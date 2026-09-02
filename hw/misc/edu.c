@@ -25,6 +25,8 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
+#include "hw/acpi/acpi_aml_interface.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/msi.h"
 #include "qemu/timer.h"
@@ -43,6 +45,10 @@ DECLARE_INSTANCE_CHECKER(EduState, EDU,
 
 #define DMA_START       0x40000
 #define DMA_SIZE        4096
+
+#define NVGRACE_C2C_LINK_STATUS     0x1498
+#define NVGRACE_HBM_TRAINING_STATUS 0x200bc
+#define NVGRACE_STATUS_READY        0xff
 
 struct EduState {
     PCIDevice pdev;
@@ -75,6 +81,10 @@ struct EduState {
     QEMUTimer dma_timer;
     char dma_buf[DMA_SIZE];
     uint64_t dma_mask;
+
+    bool nvgrace_test;
+    uint64_t nvgrace_mem_base;
+    uint64_t nvgrace_mem_size;
 };
 
 static bool edu_msi_enabled(EduState *edu)
@@ -234,6 +244,12 @@ static uint64_t edu_mmio_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case 0x98:
         dma_rw(edu, false, &val, &edu->dma.cmd, false);
+        break;
+    case NVGRACE_C2C_LINK_STATUS:
+    case NVGRACE_HBM_TRAINING_STATUS:
+        if (edu->nvgrace_test) {
+            val = NVGRACE_STATUS_READY;
+        }
         break;
     }
 
@@ -419,10 +435,46 @@ static void edu_instance_init(Object *obj)
                                    &edu->dma_mask, OBJ_PROP_FLAG_READWRITE);
 }
 
+static void edu_build_aml(AcpiDevAmlIf *adev, Aml *scope)
+{
+    EduState *edu = EDU(adev);
+    Aml *properties;
+    Aml *property;
+    Aml *dsd;
+
+    if (!edu->nvgrace_test) {
+        return;
+    }
+
+    properties = aml_package(2);
+
+    property = aml_package(2);
+    aml_append(property, aml_string("nvidia,gpu-mem-base-pa"));
+    aml_append(property, aml_int(edu->nvgrace_mem_base));
+    aml_append(properties, property);
+
+    property = aml_package(2);
+    aml_append(property, aml_string("nvidia,gpu-mem-size"));
+    aml_append(property, aml_int(edu->nvgrace_mem_size));
+    aml_append(properties, property);
+
+    dsd = aml_package(2);
+    aml_append(dsd, aml_touuid("DAFFD814-6EBA-4D8C-8A91-BC9BBF4AA301"));
+    aml_append(dsd, properties);
+    aml_append(scope, aml_name_decl("_DSD", dsd));
+}
+
+static const Property edu_properties[] = {
+    DEFINE_PROP_BOOL("nvgrace-test", EduState, nvgrace_test, false),
+    DEFINE_PROP_UINT64("nvgrace-mem-base", EduState, nvgrace_mem_base, 0),
+    DEFINE_PROP_UINT64("nvgrace-mem-size", EduState, nvgrace_mem_size, 0),
+};
+
 static void edu_class_init(ObjectClass *class, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(class);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(class);
+    AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(class);
 
     k->realize = pci_edu_realize;
     k->exit = pci_edu_uninit;
@@ -430,6 +482,8 @@ static void edu_class_init(ObjectClass *class, const void *data)
     k->device_id = 0x11e8;
     k->revision = 0x10;
     k->class_id = PCI_CLASS_OTHERS;
+    adevc->build_dev_aml = edu_build_aml;
+    device_class_set_props(dc, edu_properties);
     set_bit(DEVICE_CATEGORY_MISC, dc->categories);
 }
 
@@ -442,6 +496,7 @@ static const TypeInfo edu_types[] = {
         .class_init    = edu_class_init,
         .interfaces    = (const InterfaceInfo[]) {
             { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+            { TYPE_ACPI_DEV_AML_IF },
             { },
         },
     }

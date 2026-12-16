@@ -18,7 +18,8 @@
 #define SMPR1   0x14
 #define SQR1    0x30
 #define DR      0x40
-#define CCR     0x108
+#define ADC5    0x100
+#define CCR     0x208
 
 #define ADEN    BIT(0)
 #define START   BIT(2)
@@ -37,7 +38,7 @@
  * or DMA outputs, so materialize the elapsed transitions on each access.
  * At HCLK/2 one HCLK tick is one half of an ADC cycle.
  */
-static void adc_update(STM32G4ADC *s, int64_t now)
+static void adc_update(STM32G4Converter *s, int64_t now)
 {
     if ((s->r.cr & CAL) && now >= s->r.calibrated) {
         s->r.cr &= ~CAL;
@@ -70,14 +71,30 @@ static void adc_update(STM32G4ADC *s, int64_t now)
     }
 }
 
+/* Common addresses remain outside either converter's register set. */
+static STM32G4Converter *adc_select(STM32G4ADC *group, hwaddr *offset)
+{
+    if (*offset < ADC5) {
+        return &group->adc4;
+    }
+    *offset -= ADC5;
+    return &group->adc5;
+}
+
 static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
                             unsigned size, MemTxAttrs attrs)
 {
-    STM32G4ADC *s = opaque;
+    STM32G4ADC *group = opaque;
+    STM32G4Converter *s;
 
-    if (!s->clocked) {
+    if (!group->clocked) {
         return MEMTX_ERROR;
     }
+    if (offset == CCR) {
+        *value = group->ccr;
+        return MEMTX_OK;
+    }
+    s = adc_select(group, &offset);
     adc_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     switch (offset) {
     case ISR:
@@ -98,27 +115,25 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
             s->r.isr &= ~EOC;
         }
         break;
-    case CCR:
-        *value = s->r.ccr;
-        break;
     default:
         return MEMTX_ERROR;
     }
     return MEMTX_OK;
 }
 
-static void adc_convert(STM32G4ADC *s, int64_t now)
+static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
 {
     static const int half_cycles[] = { 5, 13, 25, 49, 95, 185, 495, 1281 };
-    unsigned sample = half_cycles[extract32(s->r.smpr, 6, 3)];
+    unsigned sample = half_cycles[extract32(s->r.smpr, 3 * s->channel, 3)];
 
     s->r.cr |= START;
     s->r.count++;
     /*
-     * Hold each input constant for one acquisition. ES0430 allows a
-     * distinct first value after more than a millisecond of inactivity.
+     * Supply the first stimulus even after recent calibration. Subsequent
+     * idle gaps over 1 ms also select it (ES0430 section 2.7.9).
      */
-    s->r.held = now - s->r.last > 1000000 ? s->first : s->code;
+    s->r.held = (s->r.count == 1 || now - s->r.last > 1000000)
+                ? s->first : s->code;
     if ((s->fault == ADC_FIRST_STUCK && s->r.count == 1) ||
         (s->fault == ADC_SECOND_STUCK && s->r.count == 2)) {
         s->r.sample = INT64_MAX;
@@ -129,8 +144,8 @@ static void adc_convert(STM32G4ADC *s, int64_t now)
      * Conservatively round 2.25 ADC clocks of trigger latency up to five
      * HCLK ticks. The 12-bit successive approximation takes 12.5 cycles.
      */
-    s->r.sample = now + clock_ticks_to_ns(s->hclk, 5 + sample);
-    s->r.complete = now + clock_ticks_to_ns(s->hclk, 5 + sample + 25);
+    s->r.sample = now + clock_ticks_to_ns(hclk, 5 + sample);
+    s->r.complete = now + clock_ticks_to_ns(hclk, 5 + sample + 25);
     if (s->fault == ADC_SECOND_SLOW && s->r.count == 2) {
         s->r.complete += 850000;
     }
@@ -140,8 +155,11 @@ static void adc_convert(STM32G4ADC *s, int64_t now)
  * Reject unsupported configurations. A prematurely issued calibration
  * or enable is ignored so software must observe progress or time out.
  */
-static MemTxResult adc_control(STM32G4ADC *s, int64_t now, uint32_t value)
+static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
+                               int64_t now, uint32_t value)
 {
+    Clock *hclk = group->hclk;
+
     switch (value) {
     case 0:
         if (s->r.cr != DEEP) {
@@ -155,37 +173,41 @@ static MemTxResult adc_control(STM32G4ADC *s, int64_t now, uint32_t value)
         }
         s->r.cr = REG;
         s->r.regulator = now + 20000;
-        trace_stm32g4_adc_regulator(now);
+        trace_stm32g4_adc_regulator(s->number, now);
         break;
     case REG | CAL:
-        if (s->r.cr != REG || !s->r.ccr) {
+        if (s->r.cr != REG || !group->ccr) {
             return MEMTX_ERROR;
         }
         if (now >= s->r.regulator) {
             s->r.cr |= CAL;
             s->r.calibrated = s->fault == ADC_CAL_STUCK ? INT64_MAX :
-                now + clock_ticks_to_ns(s->hclk, 232);
+                now + clock_ticks_to_ns(hclk, 232);
         }
         break;
     case REG | ADEN:
         if (s->r.cr == REG && s->r.calibrated &&
-            now - s->r.calibrated >= clock_ticks_to_ns(s->hclk, 8)) {
+            now - s->r.calibrated >= clock_ticks_to_ns(hclk, 8)) {
             s->r.cr |= ADEN;
             /* Stabilization budget: one default 12-bit conversion. */
             s->r.ready = s->fault == ADC_READY_STUCK ? INT64_MAX :
-                now + clock_ticks_to_ns(s->hclk, 30);
+                now + clock_ticks_to_ns(hclk, 30);
+            if (s->fault == ADC_READY_LATE) {
+                /* Finite delay to challenge the age of the ADC5 result. */
+                s->r.ready += 900000;
+            }
         }
         break;
     case REG | START:
     case REG | ADEN | START:
         /* Writing ADEN=0 does not disable an already enabled ADC. */
         if (s->r.cr != (REG | ADEN) || s->r.ready ||
-            s->r.sqr != (2 << 6)) {
+            s->r.sqr != (s->channel << 6)) {
             return MEMTX_ERROR;
         }
-        adc_convert(s, now);
-        trace_stm32g4_adc_trigger(s->r.count, now, s->r.sample, s->r.complete,
-                                  s->r.held);
+        adc_convert(s, hclk, now);
+        trace_stm32g4_adc_trigger(s->number, s->r.count, now, s->r.sample,
+                                  s->r.complete, s->r.held);
         break;
     default:
         return MEMTX_ERROR;
@@ -196,36 +218,42 @@ static MemTxResult adc_control(STM32G4ADC *s, int64_t now, uint32_t value)
 static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
                              unsigned size, MemTxAttrs attrs)
 {
-    STM32G4ADC *s = opaque;
+    STM32G4ADC *group = opaque;
+    STM32G4Converter *s;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!s->clocked) {
+    if (!group->clocked) {
         return MEMTX_ERROR;
     }
+    if (offset == CCR) {
+        adc_update(&group->adc4, now);
+        adc_update(&group->adc5, now);
+        if (((group->adc4.r.cr | group->adc5.r.cr) & (CAL | ADEN)) ||
+            value != (2 << 16)) {
+            return MEMTX_ERROR;
+        }
+        group->ccr = value;
+        return MEMTX_OK;
+    }
+    s = adc_select(group, &offset);
     adc_update(s, now);
     switch (offset) {
     case ISR:
         s->r.isr &= ~(value & 0x1f);
         break;
     case CR:
-        return adc_control(s, now, value);
+        return adc_control(group, s, now, value);
     case SMPR1:
-        if ((s->r.cr & START) || (value & ~(7u << 6))) {
+        if ((s->r.cr & START) || (value & ~(7u << (3 * s->channel)))) {
             return MEMTX_ERROR;
         }
         s->r.smpr = value;
         break;
     case SQR1:
-        if ((s->r.cr & START) || value != (2 << 6)) {
+        if ((s->r.cr & START) || value != (s->channel << 6)) {
             return MEMTX_ERROR;
         }
         s->r.sqr = value;
-        break;
-    case CCR:
-        if ((s->r.cr & (CAL | ADEN)) || value != (2 << 16)) {
-            return MEMTX_ERROR;
-        }
-        s->r.ccr = value;
         break;
     default:
         return MEMTX_ERROR;
@@ -244,8 +272,10 @@ static void adc_reset(Object *obj, ResetType type)
 {
     STM32G4ADC *s = STM32G4_ADC(obj);
 
-    memset(&s->r, 0, sizeof(s->r));
-    s->r.cr = DEEP;
+    memset(&s->adc4.r, 0, sizeof(s->adc4.r));
+    memset(&s->adc5.r, 0, sizeof(s->adc5.r));
+    s->adc4.r.cr = s->adc5.r.cr = DEEP;
+    s->ccr = 0;
     s->clocked = false;
 }
 
@@ -260,9 +290,13 @@ static void adc_init(Object *obj)
 {
     STM32G4ADC *s = STM32G4_ADC(obj);
 
+    s->adc4.number = 4;
+    s->adc4.channel = 3;
+    s->adc5.number = 5;
+    s->adc5.channel = 2;
     s->hclk = qdev_init_clock_in(DEVICE(s), "hclk", NULL, NULL, 0);
     qdev_init_gpio_in(DEVICE(s), adc_gate, 1);
-    memory_region_init_io(&s->io, obj, &adc_ops, s, TYPE_STM32G4_ADC, 0x180);
+    memory_region_init_io(&s->io, obj, &adc_ops, s, TYPE_STM32G4_ADC, 0x280);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
 }
 
@@ -270,8 +304,12 @@ static void adc_realize(DeviceState *dev, Error **errp)
 {
     STM32G4ADC *s = STM32G4_ADC(dev);
 
-    if (!clock_has_source(s->hclk) || s->first > 4095 || s->code > 4095 ||
-        s->fault > ADC_CLOCK_MISSING) {
+    if (!clock_has_source(s->hclk) ||
+        s->adc4.first > 4095 || s->adc4.code > 4095 ||
+        s->adc5.first > 4095 || s->adc5.code > 4095 ||
+        s->adc4.fault == ADC_CLOCK_MISSING ||
+        s->adc4.fault > ADC_READY_LATE ||
+        s->adc5.fault > ADC_CLOCK_MISSING) {
         error_setg(errp, "Invalid STM32G4 ADC input, fault or clock");
     }
 }

@@ -23,21 +23,19 @@ enum {
     ADC_SECOND_SLOW,
     ADC_EOC_STUCK,
     ADC_CLOCK_MISSING,
+    ADC_READY_LATE,
 };
 
-struct STM32G4ADC {
-    SysBusDevice parent_obj;
-    MemoryRegion io;
-    Clock *hclk;
+typedef struct STM32G4Converter {
+    unsigned number;
+    unsigned channel;
     uint32_t code;
     uint32_t first;
     uint32_t fault;
-    bool clocked;
 
     struct {
         uint32_t cr;
         uint32_t isr;
-        uint32_t ccr;
         uint32_t smpr;
         uint32_t sqr;
         uint32_t dr;
@@ -50,6 +48,17 @@ struct STM32G4ADC {
         unsigned count;
         uint32_t held;
     } r;
+} STM32G4Converter;
+
+/* ADC4 and ADC5 have independent registers and share the ADC345 clock. */
+struct STM32G4ADC {
+    SysBusDevice parent_obj;
+    MemoryRegion io;
+    Clock *hclk;
+    bool clocked;
+    uint32_t ccr;
+    STM32G4Converter adc4;
+    STM32G4Converter adc5;
 };
 
 #endif

@@ -100,3 +100,6 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
 # bcm2838_pcie.c
 bcm2838_pcie_host_read(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
 bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
+
+# stm32g474-c1.c
+stm32g4_c1_pads(int64_t now, uint32_t gate, uint32_t owned, uint32_t contested, uint32_t high, uint32_t input) "ns=%" PRId64 " gate=%u owned=0x%x contested=0x%x high=0x%x input=0x%x"

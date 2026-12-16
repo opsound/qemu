@@ -96,3 +96,6 @@ z2_aer915_event(int8_t event, int8_t len) "i2c event =0x%x len=%d bytes"
 
 # bcm2838.c
 bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
+
+# stm32g474-c1.c
+stm32g4_c1_pads(int64_t now, uint32_t gate, uint32_t owned, uint32_t contested, uint32_t high, uint32_t input) "ns=%" PRId64 " gate=%u owned=0x%x contested=0x%x high=0x%x input=0x%x"

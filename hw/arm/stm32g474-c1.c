@@ -11,6 +11,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "hw/adc/stm32g4_adc.h"
 #include "hw/core/irq.h"
@@ -21,6 +22,7 @@
 #include "hw/core/qdev-properties.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
+#include "trace.h"
 
 #define TYPE_C1_MACHINE MACHINE_TYPE_NAME("mc-c1")
 OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
@@ -35,6 +37,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 
 #define RCC_AHB2ENR 0x4c
 #define RCC_BDCR 0x90
+#define BDCR_LSCOEN BIT(24)
+#define BDCR_LSE_MASK 0x7u
 #define ADC345EN BIT(14)
 #define GPIO_MODER 0x00
 #define GPIO_IDR 0x10
@@ -43,7 +47,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 
 typedef struct C1Port {
     MemoryRegion io;
-    uint32_t *enr;
+    C1Machine *machine;
     uint32_t gate;
     uint32_t moder;
     uint32_t odr;
@@ -106,8 +110,8 @@ static const MemoryRegionOps rcc_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
-/* Digital inputs follow driven push-pull outputs. No external pull model. */
-static uint32_t gpio_input(C1Port *p)
+/* Ports default to push-pull. Only general-purpose outputs drive here. */
+static uint32_t gpio_outputs(C1Port *p)
 {
     uint32_t driven = 0;
 
@@ -116,7 +120,40 @@ static uint32_t gpio_input(C1Port *p)
             driven |= BIT(i);
         }
     }
-    return (p->odr | p->stuck) & driven;
+    return driven;
+}
+
+/*
+ * A retained alternate owner can invalidate a GPIO-only observation even
+ * when ODR and IDR both read low (RM0440 7.2.15, ES0430 2.2.5). Report
+ * uncertain ownership separately. No oscillator waveform is synthesized.
+ */
+static uint32_t gpio_contested(C1Port *p)
+{
+    uint32_t bdcr = p->machine->bdcr;
+
+    if (p->gate == BIT(0) && (bdcr & BDCR_LSCOEN)) {
+        return BIT(2);
+    }
+    if (p->gate == BIT(2) && (bdcr & BDCR_LSE_MASK)) {
+        return BIT(14) | BIT(15);
+    }
+    return 0;
+}
+
+static uint32_t gpio_input(C1Port *p)
+{
+    /* A disputed pad may read low. The stuck mask can force a high. */
+    return ((p->odr & ~gpio_contested(p)) | p->stuck) & gpio_outputs(p);
+}
+
+static void gpio_observe(C1Port *p)
+{
+    uint32_t outputs = gpio_outputs(p);
+
+    trace_stm32g4_c1_pads(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), p->gate,
+                          outputs & ~gpio_contested(p), gpio_contested(p),
+                          p->odr & outputs, gpio_input(p));
 }
 
 static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
@@ -124,7 +161,7 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
 {
     C1Port *p = opaque;
 
-    if (!(*p->enr & p->gate)) {
+    if (!(p->machine->ahb2enr & p->gate)) {
         return MEMTX_ERROR;
     }
     switch (offset) {
@@ -148,7 +185,7 @@ static MemTxResult gpio_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Port *p = opaque;
 
-    if (!(*p->enr & p->gate)) {
+    if (!(p->machine->ahb2enr & p->gate)) {
         return MEMTX_ERROR;
     }
     switch (offset) {
@@ -165,6 +202,7 @@ static MemTxResult gpio_write(void *opaque, hwaddr offset, uint64_t value,
     default:
         return MEMTX_ERROR;
     }
+    gpio_observe(p);
     return MEMTX_OK;
 }
 
@@ -184,11 +222,13 @@ static void c1_reset(void *opaque)
     s->a.moder = 0xabffffff;
     s->c.moder = 0xffffffff;
     s->a.odr = s->c.odr = 0;
+    gpio_observe(&s->a);
+    gpio_observe(&s->c);
 }
 
 static void port_init(C1Machine *s, C1Port *p, const char *name, int n)
 {
-    p->enr = &s->ahb2enr;
+    p->machine = s;
     p->gate = BIT(n);
     memory_region_init_io(&p->io, OBJECT(s), &gpio_ops, p, name, 0x400);
     memory_region_add_subregion(get_system_memory(), GPIO_BASE + n * 0x400,

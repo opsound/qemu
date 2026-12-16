@@ -34,9 +34,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define SRAM1_SIZE (80 * KiB)
 #define RCC_BASE 0x40021000
 #define GPIO_BASE 0x48000000
+#define PWR_BASE 0x40007000
+#define PWR_CR3 0x08
+#define PWR_DBDIS BIT(14)
 #define HSI_HZ 16000000
 
 #define RCC_AHB2ENR 0x4c
+#define RCC_APB1ENR1 0x58
+#define PWREN BIT(28)
 #define RCC_BDCR 0x90
 #define BDCR_LSCOEN BIT(24)
 #define BDCR_LSE_MASK 0x7u
@@ -58,6 +63,25 @@ enum {
     B_WRONG_OWNER,
 };
 
+enum {
+    PWR_NORMAL,
+    PWR_GATE_MISSING,
+    PWR_DBDIS_MISSING,
+    PWR_RRS_TOGGLED,
+    PWR_GATE_LOST,
+    PWR_DBDIS_LOST,
+    PWR_GATE_CHANGED,
+};
+
+typedef struct C1Power {
+    MemoryRegion io;
+    uint32_t initial_cr3;
+    uint32_t fault;
+    uint32_t apb;
+    uint32_t cr3;
+    bool written;
+} C1Power;
+
 typedef struct C1Port {
     MemoryRegion io;
     C1Machine *machine;
@@ -75,6 +99,7 @@ struct C1Machine {
     MemoryRegion alias;
     MemoryRegion sram;
     MemoryRegion rcc;
+    C1Power power;
     C1Port a;
     C1Port b;
     C1Port c;
@@ -86,6 +111,67 @@ struct C1Machine {
     uint32_t bdcr;
 };
 
+/*
+ * RM0440 sections 6.4.3 and 7.4.17. The board firmware only enables
+ * PWR and disables the UCPD dead battery pull-downs. Trace the digital
+ * control state, without inferring voltage or the CAN transceiver state.
+ */
+static void power_observe(C1Power *p)
+{
+    trace_stm32g4_c1_power(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                           p->apb, p->cr3);
+}
+
+static MemTxResult power_read(void *opaque, hwaddr offset, uint64_t *data,
+                              unsigned size, MemTxAttrs attrs)
+{
+    C1Power *p = opaque;
+
+    if (offset != PWR_CR3 || !(p->apb & PWREN)) {
+        return MEMTX_ERROR;
+    }
+    *data = p->cr3;
+    /* Lose state after the first post-write read, before a later recheck. */
+    if (p->written) {
+        p->written = false;
+        if (p->fault == PWR_GATE_LOST) {
+            p->apb &= ~PWREN;
+            power_observe(p);
+        } else if (p->fault == PWR_DBDIS_LOST) {
+            p->cr3 &= ~PWR_DBDIS;
+            power_observe(p);
+        }
+    }
+    return MEMTX_OK;
+}
+
+static MemTxResult power_write(void *opaque, hwaddr offset, uint64_t value,
+                               unsigned size, MemTxAttrs attrs)
+{
+    C1Power *p = opaque;
+
+    if (offset != PWR_CR3 || !(p->apb & PWREN) ||
+        value != (p->cr3 | PWR_DBDIS)) {
+        return MEMTX_ERROR;
+    }
+    if (p->fault != PWR_DBDIS_MISSING) {
+        p->cr3 = value;
+    }
+    if (p->fault == PWR_RRS_TOGGLED) {
+        p->cr3 ^= BIT(8);
+    }
+    p->written = true;
+    power_observe(p);
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps power_ops = {
+    .read_with_attrs = power_read,
+    .write_with_attrs = power_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
                             unsigned size, MemTxAttrs attrs)
 {
@@ -94,6 +180,9 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
     switch (offset) {
     case RCC_AHB2ENR:
         *data = s->ahb2enr;
+        break;
+    case RCC_APB1ENR1:
+        *data = s->power.apb;
         break;
     case RCC_BDCR:
         *data = s->bdcr;
@@ -109,6 +198,19 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Machine *s = opaque;
 
+    if (offset == RCC_APB1ENR1) {
+        if (value != (s->power.apb | PWREN)) {
+            return MEMTX_ERROR;
+        }
+        if (s->power.fault != PWR_GATE_MISSING) {
+            s->power.apb = value;
+        }
+        if (s->power.fault == PWR_GATE_CHANGED) {
+            s->power.apb ^= BIT(0);
+        }
+        power_observe(&s->power);
+        return MEMTX_OK;
+    }
     if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN))) {
         return MEMTX_ERROR;
     }
@@ -290,6 +392,10 @@ static void c1_reset(void *opaque)
 
     /* System reset leaves the backup domain and external faults intact. */
     s->ahb2enr = 0;
+    s->power.apb = 0x400;
+    s->power.cr3 = s->power.initial_cr3;
+    s->power.written = false;
+    power_observe(&s->power);
     s->enable_low_ns = -1;
     s->a.moder = 0xabffffff;
     s->b.moder = 0xfffffebf;
@@ -319,6 +425,10 @@ static void c1_init(MachineState *machine)
     Clock *hclk = clock_new(OBJECT(s), "HCLK");
     Clock *refclk = clock_new(OBJECT(s), "REFCLK");
 
+    if (s->power.fault > PWR_GATE_CHANGED) {
+        error_report("Invalid C1 power fault");
+        exit(EXIT_FAILURE);
+    }
     if (s->b_fault > B_WRONG_OWNER || s->nfault_low > 1) {
         error_report("Invalid C1 GPIOB or nFAULT input");
         exit(EXIT_FAILURE);
@@ -338,6 +448,9 @@ static void c1_init(MachineState *machine)
     memory_region_add_subregion(mem, SRAM1_BASE, &s->sram);
     memory_region_init_io(&s->rcc, OBJECT(s), &rcc_ops, s, "c1.rcc", 0x400);
     memory_region_add_subregion(mem, RCC_BASE, &s->rcc);
+    memory_region_init_io(&s->power.io, OBJECT(s), &power_ops, &s->power,
+                          "c1.pwr", 0x400);
+    memory_region_add_subregion(mem, PWR_BASE, &s->power.io);
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
@@ -374,6 +487,11 @@ static void c1_instance_init(Object *obj)
     object_property_add_uint32_ptr(obj, "adc-first", &s->adc.first,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "adc-fault", &s->adc.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    s->power.initial_cr3 = 0x8000;
+    object_property_add_uint32_ptr(obj, "pwr-cr3", &s->power.initial_cr3,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "pwr-fault", &s->power.fault,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "nfault-low", &s->nfault_low,
                                    OBJ_PROP_FLAG_READWRITE);

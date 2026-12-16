@@ -1,10 +1,10 @@
 /*
- * C1 startup model for STM32G474CE (RM0440, sections 7 and 9).
+ * C1 startup model for STM32G474CE (RM0440, sections 7, 9 and 21).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Only the reset clock, flash boot mapping, SRAM1, GPIOA/C and their
- * clock gates are implemented. Unsupported register accesses fault.
+ * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/C, ADC5
+ * and clock gates. Unsupported register accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -12,6 +12,8 @@
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
+#include "hw/adc/stm32g4_adc.h"
+#include "hw/core/irq.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
@@ -33,6 +35,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 
 #define RCC_AHB2ENR 0x4c
 #define RCC_BDCR 0x90
+#define ADC345EN BIT(14)
 #define GPIO_MODER 0x00
 #define GPIO_IDR 0x10
 #define GPIO_ODR 0x14
@@ -50,6 +53,7 @@ typedef struct C1Port {
 struct C1Machine {
     MachineState parent;
     ARMv7MState armv7m;
+    STM32G4ADC adc;
     MemoryRegion flash;
     MemoryRegion alias;
     MemoryRegion sram;
@@ -83,10 +87,15 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Machine *s = opaque;
 
-    if (offset != RCC_AHB2ENR || (value & ~0x5u)) {
+    if (offset != RCC_AHB2ENR || (value & ~(0x5u | ADC345EN))) {
         return MEMTX_ERROR;
     }
+    if (s->adc.fault == ADC_CLOCK_MISSING) {
+        value &= ~ADC345EN;
+    }
     s->ahb2enr = value;
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->adc), 0),
+                 (value & ADC345EN) != 0);
     return MEMTX_OK;
 }
 
@@ -211,6 +220,9 @@ static void c1_init(MachineState *machine)
     memory_region_add_subregion(mem, RCC_BASE, &s->rcc);
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->c, "c1.gpioc", 2);
+    qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000600);
 
     object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
     arm = DEVICE(&s->armv7m);
@@ -233,6 +245,15 @@ static void c1_instance_init(Object *obj)
 {
     C1Machine *s = C1_MACHINE(obj);
 
+    object_initialize_child(obj, "adc5", &s->adc, TYPE_STM32G4_ADC);
+    s->adc.code = 1337;
+    s->adc.first = 4095;
+    object_property_add_uint32_ptr(obj, "adc-code", &s->adc.code,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc-first", &s->adc.first,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc-fault", &s->adc.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "bdcr", &s->bdcr,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "gpioa-stuck-high", &s->a.stuck,
@@ -248,7 +269,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset and GPIO subset)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO and ADC5 subset)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

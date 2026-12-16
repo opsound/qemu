@@ -11,6 +11,7 @@
 #include "qapi/error.h"
 #include "hw/adc/stm32g4_adc.h"
 #include "hw/core/qdev-clock.h"
+#include "trace.h"
 
 #define ISR     0x00
 #define CR      0x08
@@ -154,6 +155,7 @@ static MemTxResult adc_control(STM32G4ADC *s, int64_t now, uint32_t value)
         }
         s->r.cr = REG;
         s->r.regulator = now + 20000;
+        trace_stm32g4_adc_regulator(now);
         break;
     case REG | CAL:
         if (s->r.cr != REG || !s->r.ccr) {
@@ -182,6 +184,8 @@ static MemTxResult adc_control(STM32G4ADC *s, int64_t now, uint32_t value)
             return MEMTX_ERROR;
         }
         adc_convert(s, now);
+        trace_stm32g4_adc_trigger(s->r.count, now, s->r.sample, s->r.complete,
+                                  s->r.held);
         break;
     default:
         return MEMTX_ERROR;

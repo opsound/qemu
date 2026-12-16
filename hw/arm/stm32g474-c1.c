@@ -1,10 +1,10 @@
 /*
- * C1 startup model for STM32G474CE (RM0440, sections 7, 9 and 21).
+ * C1 startup model for STM32G474CE (RM0440, sections 6, 7, 9, 21 and 42).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C, ADC5
- * and clock gates. Unsupported register accesses fault.
+ * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
+ * PWR, clock gates, ADC5 and SPI1. Unsupported register accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -21,6 +21,8 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/ssi/as5047p.h"
+#include "hw/ssi/stm32g4_spi.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "trace.h"
@@ -42,6 +44,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define RCC_AHB2ENR 0x4c
 #define RCC_APB1ENR1 0x58
 #define PWREN BIT(28)
+#define RCC_APB2ENR 0x60
+#define SPI1EN BIT(12)
 #define RCC_BDCR 0x90
 #define BDCR_LSCOEN BIT(24)
 #define BDCR_LSE_MASK 0x7u
@@ -52,6 +56,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define GPIO_ODR 0x14
 #define GPIO_BSRR 0x18
 
+#define GPIO_AFRL 0x20
+#define PB2 BIT(2)
+#define PB2_MODE (3u << 4)
+#define PB2_OUT BIT(4)
 #define PB13_MODE (3u << 26)
 #define PC14 BIT(14)
 
@@ -73,6 +81,19 @@ enum {
     PWR_GATE_CHANGED,
 };
 
+enum {
+    SPI_NORMAL,
+    SPI_GATE_MISSING,
+    SPI_BUSY,
+    SPI_OVERRUN,
+    SPI_EARLY_RX,
+    SPI_CS_HIGH,
+    SPI_CS_LOW,
+    SPI_DRIVER_LOW,
+    SPI_CR2_MISSING,
+    SPI_PRELOAD_MISSING,
+};
+
 typedef struct C1Power {
     MemoryRegion io;
     uint32_t initial_cr3;
@@ -89,12 +110,21 @@ typedef struct C1Port {
     uint32_t moder;
     uint32_t odr;
     uint32_t stuck;
+    uint32_t afrl;
+    uint32_t pupdr;
 } C1Port;
 
 struct C1Machine {
     MachineState parent;
     ARMv7MState armv7m;
     STM32G4ADC adc;
+    STM32G4SPI spi;
+    AS5047PState rotor;
+    qemu_irq cs;
+    uint32_t spi_fault;
+    uint32_t apb2;
+    bool cs_preloaded;
+    bool driver_low;
     MemoryRegion flash;
     MemoryRegion alias;
     MemoryRegion sram;
@@ -184,6 +214,9 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
     case RCC_APB1ENR1:
         *data = s->power.apb;
         break;
+    case RCC_APB2ENR:
+        *data = s->apb2;
+        break;
     case RCC_BDCR:
         *data = s->bdcr;
         break;
@@ -198,6 +231,16 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Machine *s = opaque;
 
+    if (offset == RCC_APB2ENR) {
+        if (value != SPI1EN) {
+            return MEMTX_ERROR;
+        }
+        if (s->spi_fault != SPI_GATE_MISSING) {
+            s->apb2 = value;
+            qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->spi), 0), 1);
+        }
+        return MEMTX_OK;
+    }
     if (offset == RCC_APB1ENR1) {
         if (value != (s->power.apb | PWREN)) {
             return MEMTX_ERROR;
@@ -287,11 +330,40 @@ static void gpio_observe(C1Port *p)
                           p->odr & outputs, input);
 }
 
+/* PB2 selects the external encoder. An undriven pad has no valid level. */
+static bool cs_high(C1Machine *s)
+{
+    if ((s->b.moder & PB2_MODE) != PB2_OUT || s->spi_fault == SPI_CS_LOW) {
+        return false;
+    }
+    return (s->b.odr & PB2) || s->spi_fault == SPI_CS_HIGH;
+}
+
+static void rotor_pins(C1Machine *s)
+{
+    bool driven = (s->b.moder & PB2_MODE) == PB2_OUT;
+    bool request = s->b.odr & PB2;
+    bool high = cs_high(s);
+    bool ready = driven && (s->power.cr3 & PWR_DBDIS) && !s->b.pupdr &&
+        s->b.afrl == 0x00050000 && s->a.afrl == 0x50500000 &&
+        extract32(s->b.moder, 8, 2) == 2 &&
+        extract32(s->a.moder, 10, 2) == 2 &&
+        extract32(s->a.moder, 14, 2) == 2;
+
+    trace_stm32g4_c1_cs(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                        driven, request, high, ready);
+    if (driven && !request && s->spi_fault == SPI_DRIVER_LOW) {
+        s->driver_low = true;
+    }
+    qemu_set_irq(s->cs, !driven || high);
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->spi), 1), ready && !high);
+}
+
 /*
  * PB13 sees the external pull-up unless the open-drain driver sinks
  * current. A high level also models a disconnected driver. The optional
  * low interval is relative to the first observed low drive on PC14.
- * No other port B pin is connected in this subset.
+ * PB2 is the only other modeled digital input on port B.
  */
 static MemTxResult gpio_b_read(C1Machine *s, hwaddr offset, uint64_t *data)
 {
@@ -300,14 +372,24 @@ static MemTxResult gpio_b_read(C1Machine *s, hwaddr offset, uint64_t *data)
         *data = s->b.moder;
         break;
     case GPIO_PUPDR:
-        *data = 0x100 | (s->b_fault == B_PULL_PRESENT ? BIT(26) : 0);
+        *data = s->b.pupdr | (s->b_fault == B_PULL_PRESENT ? BIT(26) : 0);
+        break;
+    case GPIO_AFRL:
+        *data = s->b.afrl;
+        break;
+    case GPIO_ODR:
+        *data = s->b.odr;
         break;
     case GPIO_IDR: {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        bool low = s->nfault_low || (s->enable_low_ns >= 0 &&
-                   now - s->enable_low_ns < (int64_t)s->nfault_us * 1000);
+        bool low = s->nfault_low || s->driver_low ||
+                   (s->enable_low_ns >= 0 &&
+                    now - s->enable_low_ns < (int64_t)s->nfault_us * 1000);
 
         *data = low || (s->b.moder & PB13_MODE) ? 0 : BIT(13);
+        if (cs_high(s)) {
+            *data |= PB2;
+        }
         trace_stm32g4_c1_nfault(s->enable_low_ns, now, low);
         break;
     }
@@ -329,6 +411,12 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
         return gpio_b_read(p->machine, offset, data);
     }
     switch (offset) {
+    case GPIO_AFRL:
+        if (p != &p->machine->a) {
+            return MEMTX_ERROR;
+        }
+        *data = p->afrl;
+        break;
     case GPIO_MODER:
         *data = p->moder;
         break;
@@ -344,6 +432,51 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
     return MEMTX_OK;
 }
 
+static MemTxResult gpio_b_write(C1Machine *s, hwaddr offset, uint32_t value)
+{
+    C1Port *p = &s->b;
+
+    switch (offset) {
+    case GPIO_MODER:
+        if (value == (p->moder & ~PB13_MODE)) {
+            if (s->b_fault != B_MODE_STUCK) {
+                p->moder = value;
+            }
+            return MEMTX_OK;
+        }
+        if (value != ((p->moder & ~PB2_MODE) | PB2_OUT)) {
+            return MEMTX_ERROR;
+        }
+        p->moder = value;
+        break;
+    case GPIO_BSRR:
+        if (value != PB2 && value != (PB2 << 16)) {
+            return MEMTX_ERROR;
+        }
+        if (s->cs_preloaded || s->spi_fault != SPI_PRELOAD_MISSING) {
+            p->odr = value & PB2;
+        }
+        s->cs_preloaded = true;
+        break;
+    case GPIO_PUPDR:
+        if (value) {
+            return MEMTX_ERROR;
+        }
+        p->pupdr = value;
+        break;
+    case GPIO_AFRL:
+        if (value != 0x00050000) {
+            return MEMTX_ERROR;
+        }
+        p->afrl = value;
+        break;
+    default:
+        return MEMTX_ERROR;
+    }
+    rotor_pins(s);
+    return MEMTX_OK;
+}
+
 static MemTxResult gpio_write(void *opaque, hwaddr offset, uint64_t value,
                               unsigned size, MemTxAttrs attrs)
 {
@@ -353,17 +486,21 @@ static MemTxResult gpio_write(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_ERROR;
     }
     if (p == &p->machine->b) {
-        if (offset != GPIO_MODER || value != (p->moder & ~PB13_MODE)) {
-            return MEMTX_ERROR;
-        }
-        if (p->machine->b_fault != B_MODE_STUCK) {
-            p->moder = value;
-        }
-        return MEMTX_OK;
+        return gpio_b_write(p->machine, offset, value);
     }
     switch (offset) {
+    case GPIO_AFRL:
+        if (p != &p->machine->a || value != 0x50500000) {
+            return MEMTX_ERROR;
+        }
+        p->afrl = value;
+        rotor_pins(p->machine);
+        return MEMTX_OK;
     case GPIO_MODER:
         p->moder = value;
+        if (p == &p->machine->a && p->machine->cs_preloaded) {
+            rotor_pins(p->machine);
+        }
         break;
     case GPIO_ODR:
         p->odr = value & 0xffff;
@@ -392,6 +529,12 @@ static void c1_reset(void *opaque)
 
     /* System reset leaves the backup domain and external faults intact. */
     s->ahb2enr = 0;
+    s->apb2 = 0;
+    s->cs_preloaded = false;
+    s->driver_low = false;
+    s->b.odr = 0;
+    s->b.pupdr = 0x100;
+    s->a.afrl = s->b.afrl = 0;
     s->power.apb = 0x400;
     s->power.cr3 = s->power.initial_cr3;
     s->power.written = false;
@@ -425,6 +568,25 @@ static void c1_init(MachineState *machine)
     Clock *hclk = clock_new(OBJECT(s), "HCLK");
     Clock *refclk = clock_new(OBJECT(s), "REFCLK");
 
+    switch (s->spi_fault) {
+    case SPI_BUSY:
+        s->spi.fault = G4_SPI_BUSY;
+        break;
+    case SPI_OVERRUN:
+        s->spi.fault = G4_SPI_OVERRUN;
+        break;
+    case SPI_EARLY_RX:
+        s->spi.fault = G4_SPI_EARLY;
+        break;
+    case SPI_CR2_MISSING:
+        s->spi.fault = G4_SPI_DROP_CR2;
+        break;
+    default:
+        if (s->spi_fault > SPI_PRELOAD_MISSING) {
+            error_report("Invalid C1 SPI fault");
+            exit(EXIT_FAILURE);
+        }
+    }
     if (s->power.fault > PWR_GATE_CHANGED) {
         error_report("Invalid C1 power fault");
         exit(EXIT_FAILURE);
@@ -454,6 +616,11 @@ static void c1_init(MachineState *machine)
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
+    qdev_connect_clock_in(DEVICE(&s->spi), "pclk", hclk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->spi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi), 0, 0x40013000);
+    qdev_realize(DEVICE(&s->rotor), BUS(s->spi.bus), &error_fatal);
+    s->cs = qdev_get_gpio_in_named(DEVICE(&s->rotor), SSI_GPIO_CS, 0);
     qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000600);
@@ -479,6 +646,26 @@ static void c1_instance_init(Object *obj)
 {
     C1Machine *s = C1_MACHINE(obj);
 
+    object_initialize_child(obj, "spi1", &s->spi, TYPE_STM32G4_SPI);
+    object_initialize_child(obj, "rotor", &s->rotor, TYPE_AS5047P);
+    s->rotor.angle = 0x1234;
+    s->rotor.diag = 0x180;
+    s->rotor.diag2 = 0x181;
+    s->spi.frame = 1;
+    object_property_add_uint32_ptr(obj, "rotor-angle", &s->rotor.angle,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-diag", &s->rotor.diag,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-diag2", &s->rotor.diag2,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-frame", &s->rotor.replace_frame,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-rx", &s->rotor.replace_word,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "spi-fault", &s->spi_fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "spi-frame", &s->spi.frame,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_initialize_child(obj, "adc5", &s->adc, TYPE_STM32G4_ADC);
     s->adc.code = 1337;
     s->adc.first = 4095;
@@ -514,7 +701,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO and ADC5 subset)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC5 and SPI1 subset)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

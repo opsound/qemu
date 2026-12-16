@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
- * PWR, clock gates, ADC5 and SPI1. Unsupported register accesses fault.
+ * PWR, clock gates, ADC4/5 and SPI1. Unsupported register accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -257,7 +257,7 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN))) {
         return MEMTX_ERROR;
     }
-    if (s->adc.fault == ADC_CLOCK_MISSING) {
+    if (s->adc.adc5.fault == ADC_CLOCK_MISSING) {
         value &= ~ADC345EN;
     }
     if (s->b_fault == B_CLOCK_MISSING) {
@@ -623,7 +623,7 @@ static void c1_init(MachineState *machine)
     s->cs = qdev_get_gpio_in_named(DEVICE(&s->rotor), SSI_GPIO_CS, 0);
     qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000600);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000500);
 
     object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
     arm = DEVICE(&s->armv7m);
@@ -666,14 +666,22 @@ static void c1_instance_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "spi-frame", &s->spi.frame,
                                    OBJ_PROP_FLAG_READWRITE);
-    object_initialize_child(obj, "adc5", &s->adc, TYPE_STM32G4_ADC);
-    s->adc.code = 1337;
-    s->adc.first = 4095;
-    object_property_add_uint32_ptr(obj, "adc-code", &s->adc.code,
+    object_initialize_child(obj, "adc345", &s->adc, TYPE_STM32G4_ADC);
+    s->adc.adc4.code = 719;
+    s->adc.adc4.first = 4095;
+    object_property_add_uint32_ptr(obj, "adc4-code", &s->adc.adc4.code,
                                    OBJ_PROP_FLAG_READWRITE);
-    object_property_add_uint32_ptr(obj, "adc-first", &s->adc.first,
+    object_property_add_uint32_ptr(obj, "adc4-first", &s->adc.adc4.first,
                                    OBJ_PROP_FLAG_READWRITE);
-    object_property_add_uint32_ptr(obj, "adc-fault", &s->adc.fault,
+    object_property_add_uint32_ptr(obj, "adc4-fault", &s->adc.adc4.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    s->adc.adc5.code = 1337;
+    s->adc.adc5.first = 4095;
+    object_property_add_uint32_ptr(obj, "adc-code", &s->adc.adc5.code,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc-first", &s->adc.adc5.first,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc-fault", &s->adc.adc5.fault,
                                    OBJ_PROP_FLAG_READWRITE);
     s->power.initial_cr3 = 0x8000;
     object_property_add_uint32_ptr(obj, "pwr-cr3", &s->power.initial_cr3,
@@ -701,7 +709,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC5 and SPI1 subset)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC4/5 and SPI1 subset)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

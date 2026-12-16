@@ -3,12 +3,13 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
- * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/C, ADC5
+ * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C, ADC5
  * and clock gates. Unsupported register accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -41,9 +42,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define BDCR_LSE_MASK 0x7u
 #define ADC345EN BIT(14)
 #define GPIO_MODER 0x00
+#define GPIO_PUPDR 0x0c
 #define GPIO_IDR 0x10
 #define GPIO_ODR 0x14
 #define GPIO_BSRR 0x18
+
+#define PB13_MODE (3u << 26)
+#define PC14 BIT(14)
+
+enum {
+    B_NORMAL,
+    B_CLOCK_MISSING,
+    B_MODE_STUCK,
+    B_PULL_PRESENT,
+    B_WRONG_OWNER,
+};
 
 typedef struct C1Port {
     MemoryRegion io;
@@ -63,7 +76,12 @@ struct C1Machine {
     MemoryRegion sram;
     MemoryRegion rcc;
     C1Port a;
+    C1Port b;
     C1Port c;
+    uint32_t b_fault;
+    uint32_t nfault_low;
+    uint32_t nfault_us;
+    int64_t enable_low_ns;
     uint32_t ahb2enr;
     uint32_t bdcr;
 };
@@ -91,11 +109,14 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Machine *s = opaque;
 
-    if (offset != RCC_AHB2ENR || (value & ~(0x5u | ADC345EN))) {
+    if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN))) {
         return MEMTX_ERROR;
     }
     if (s->adc.fault == ADC_CLOCK_MISSING) {
         value &= ~ADC345EN;
+    }
+    if (s->b_fault == B_CLOCK_MISSING) {
+        value &= ~BIT(1);
     }
     s->ahb2enr = value;
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->adc), 0),
@@ -151,9 +172,47 @@ static void gpio_observe(C1Port *p)
 {
     uint32_t outputs = gpio_outputs(p);
 
-    trace_stm32g4_c1_pads(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), p->gate,
-                          outputs & ~gpio_contested(p), gpio_contested(p),
-                          p->odr & outputs, gpio_input(p));
+    C1Machine *s = p->machine;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t owned = outputs & ~gpio_contested(p);
+    uint32_t input = gpio_input(p);
+
+    if (p == &s->c && (owned & PC14) && !(input & PC14) &&
+        s->enable_low_ns < 0) {
+        s->enable_low_ns = now;
+    }
+    trace_stm32g4_c1_pads(now, p->gate, owned, gpio_contested(p),
+                          p->odr & outputs, input);
+}
+
+/*
+ * PB13 sees the external pull-up unless the open-drain driver sinks
+ * current. A high level also models a disconnected driver. The optional
+ * low interval is relative to the first observed low drive on PC14.
+ * No other port B pin is connected in this subset.
+ */
+static MemTxResult gpio_b_read(C1Machine *s, hwaddr offset, uint64_t *data)
+{
+    switch (offset) {
+    case GPIO_MODER:
+        *data = s->b.moder;
+        break;
+    case GPIO_PUPDR:
+        *data = 0x100 | (s->b_fault == B_PULL_PRESENT ? BIT(26) : 0);
+        break;
+    case GPIO_IDR: {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        bool low = s->nfault_low || (s->enable_low_ns >= 0 &&
+                   now - s->enable_low_ns < (int64_t)s->nfault_us * 1000);
+
+        *data = low || (s->b.moder & PB13_MODE) ? 0 : BIT(13);
+        trace_stm32g4_c1_nfault(s->enable_low_ns, now, low);
+        break;
+    }
+    default:
+        return MEMTX_ERROR;
+    }
+    return MEMTX_OK;
 }
 
 static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
@@ -163,6 +222,9 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
 
     if (!(p->machine->ahb2enr & p->gate)) {
         return MEMTX_ERROR;
+    }
+    if (p == &p->machine->b) {
+        return gpio_b_read(p->machine, offset, data);
     }
     switch (offset) {
     case GPIO_MODER:
@@ -187,6 +249,15 @@ static MemTxResult gpio_write(void *opaque, hwaddr offset, uint64_t value,
 
     if (!(p->machine->ahb2enr & p->gate)) {
         return MEMTX_ERROR;
+    }
+    if (p == &p->machine->b) {
+        if (offset != GPIO_MODER || value != (p->moder & ~PB13_MODE)) {
+            return MEMTX_ERROR;
+        }
+        if (p->machine->b_fault != B_MODE_STUCK) {
+            p->moder = value;
+        }
+        return MEMTX_OK;
     }
     switch (offset) {
     case GPIO_MODER:
@@ -219,7 +290,12 @@ static void c1_reset(void *opaque)
 
     /* System reset leaves the backup domain and external faults intact. */
     s->ahb2enr = 0;
+    s->enable_low_ns = -1;
     s->a.moder = 0xabffffff;
+    s->b.moder = 0xfffffebf;
+    if (s->b_fault == B_WRONG_OWNER) {
+        s->b.moder &= ~BIT(26);
+    }
     s->c.moder = 0xffffffff;
     s->a.odr = s->c.odr = 0;
     gpio_observe(&s->a);
@@ -243,6 +319,10 @@ static void c1_init(MachineState *machine)
     Clock *hclk = clock_new(OBJECT(s), "HCLK");
     Clock *refclk = clock_new(OBJECT(s), "REFCLK");
 
+    if (s->b_fault > B_WRONG_OWNER || s->nfault_low > 1) {
+        error_report("Invalid C1 GPIOB or nFAULT input");
+        exit(EXIT_FAILURE);
+    }
     clock_set_hz(hclk, HSI_HZ);
     clock_set_hz(refclk, HSI_HZ / 8);
 
@@ -259,6 +339,7 @@ static void c1_init(MachineState *machine)
     memory_region_init_io(&s->rcc, OBJECT(s), &rcc_ops, s, "c1.rcc", 0x400);
     memory_region_add_subregion(mem, RCC_BASE, &s->rcc);
     port_init(s, &s->a, "c1.gpioa", 0);
+    port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
     qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
@@ -293,6 +374,12 @@ static void c1_instance_init(Object *obj)
     object_property_add_uint32_ptr(obj, "adc-first", &s->adc.first,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "adc-fault", &s->adc.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "nfault-low", &s->nfault_low,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "nfault-us", &s->nfault_us,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "gpiob-fault", &s->b_fault,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "bdcr", &s->bdcr,
                                    OBJ_PROP_FLAG_READWRITE);

@@ -249,12 +249,13 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
     return MEMTX_OK;
 }
 
-static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
+static void adc_convert(STM32G4Converter *s, STM32G4ADC *group, int64_t now)
 {
     static const int half_cycles[] = { 5, 13, 25, 49, 95, 185, 495, 1281 };
+    Clock *hclk = group->hclk;
     unsigned sample = half_cycles[extract32(s->r.smpr, 3 * s->channel, 3)];
-    unsigned half = s->group->div4 ? 2 : 1;
-    unsigned hold = (s->group->div4 ? 9 : 5) + half * sample;
+    unsigned half = group->div4 ? 2 : 1;
+    unsigned hold = (group->div4 ? 9 : 5) + half * sample;
 
     s->r.cr |= START;
     s->r.count++;
@@ -332,7 +333,7 @@ static void adc_edge(void *opaque)
     if (timer_pending(&s->event)) {
         return;
     }
-    adc_convert(s, group->hclk, now);
+    adc_convert(s, group, now);
     if (s->number == 3 && group->shunt_fault == G4_SHUNT_EARLY) {
         s->r.complete = now + 40000;
         s->r.sample = s->r.complete -
@@ -479,7 +480,7 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
             }
             break;
         }
-        adc_convert(s, hclk, now);
+        adc_convert(s, group, now);
         trace_stm32g4_adc_trigger(s->number, s->r.count, now, s->r.sample,
                                   s->r.complete, s->r.held);
         break;

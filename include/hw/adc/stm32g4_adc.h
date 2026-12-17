@@ -124,6 +124,7 @@ struct STM32G4ADC {
     SysBusDevice parent_obj;
     MemoryRegion io;
     Clock *hclk;
+    bool div4;
     bool clocked;
     uint32_t ccr;
     bool clocked12;

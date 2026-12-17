@@ -536,6 +536,10 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN | ADC12EN))) {
         return MEMTX_ERROR;
     }
+    if (s->clk.proof && (value & (ADC345EN | ADC12EN)) &&
+        s->clk.cfgr != 0xf) {
+        return MEMTX_ERROR;
+    }
     if (s->adc.triplet_fault == G4_TRIO_GATE) {
         value &= ~ADC12EN;
     }
@@ -940,6 +944,7 @@ static void c1_init(MachineState *machine)
         s->power.proof = true;
         s->power.cr5 = s->clk.fault == CLOCK_BOOST ? 0 : BIT(8);
         s->tim2.periodic = true;
+        s->adc.div4 = true;
     } else {
         s->clk.timclk = hclk;
     }

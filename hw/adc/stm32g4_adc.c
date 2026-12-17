@@ -41,6 +41,12 @@
 #define EOS     BIT(3)
 #define OVR     BIT(4)
 
+static uint32_t adc_ccr(const STM32G4ADC *group)
+{
+    /* CKMODE: synchronous HCLK/4 at 144 MHz, HCLK/2 at 16 MHz. */
+    return (group->div4 ? 3u : 2u) << 16;
+}
+
 static bool adc_armed(STM32G4Converter *s)
 {
     return s->r.cfgr == TIM2_RISE && (s->r.cr & (START | STOP)) == START;
@@ -247,6 +253,8 @@ static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
 {
     static const int half_cycles[] = { 5, 13, 25, 49, 95, 185, 495, 1281 };
     unsigned sample = half_cycles[extract32(s->r.smpr, 3 * s->channel, 3)];
+    unsigned half = s->group->div4 ? 2 : 1;
+    unsigned hold = (s->group->div4 ? 9 : 5) + half * sample;
 
     s->r.cr |= START;
     s->r.count++;
@@ -267,12 +275,9 @@ static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
         s->r.complete = INT64_MAX;
         return;
     }
-    /*
-     * Conservatively round 2.25 ADC clocks of trigger latency up to five
-     * HCLK ticks. The 12-bit successive approximation takes 12.5 cycles.
-     */
-    s->r.sample = now + clock_ticks_to_ns(hclk, 5 + sample);
-    s->r.complete = now + clock_ticks_to_ns(hclk, 5 + sample + 25);
+    /* Round trigger latency up. SAR takes 12.5 ADC clocks. */
+    s->r.sample = now + clock_ticks_to_ns(hclk, hold);
+    s->r.complete = now + clock_ticks_to_ns(hclk, hold + half * 25);
     if (s->fault == ADC_SECOND_SLOW && s->r.count == 2) {
         s->r.complete += 850000;
     }
@@ -330,7 +335,8 @@ static void adc_edge(void *opaque)
     adc_convert(s, group->hclk, now);
     if (s->number == 3 && group->shunt_fault == G4_SHUNT_EARLY) {
         s->r.complete = now + 40000;
-        s->r.sample = s->r.complete - clock_ticks_to_ns(group->hclk, 25);
+        s->r.sample = s->r.complete -
+            clock_ticks_to_ns(group->hclk, group->div4 ? 50 : 25);
     } else if (s->r.count == 2) {
         if (s->number == 1 && group->triplet_fault == G4_TRIO_LATE) {
             s->r.complete += 40000;
@@ -395,6 +401,12 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
 {
     Clock *hclk = group->hclk;
     uint32_t ccr = s->number <= 2 ? group->ccr12 : group->ccr;
+    unsigned divider = group->div4 ? 4 : 2;
+
+    if (group->div4 && (s->number > 3 || group->ccr != adc_ccr(group) ||
+                        group->ccr12 != adc_ccr(group))) {
+        return MEMTX_ERROR;
+    }
 
     switch (value) {
     case 0:
@@ -425,16 +437,22 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
         if (now >= s->r.regulator) {
             s->r.cr |= CAL;
             s->r.calibrated = s->fault == ADC_CAL_STUCK ? INT64_MAX :
-                now + clock_ticks_to_ns(hclk, 232);
+                now + clock_ticks_to_ns(hclk, 116 * divider);
+            if (group->div4) {
+                adc_event(s, "calibrate", now, s->r.cr);
+            }
         }
         break;
     case REG | ADEN:
         if (s->r.cr == REG && s->r.calibrated &&
-            now - s->r.calibrated >= clock_ticks_to_ns(hclk, 8)) {
+            now - s->r.calibrated >= clock_ticks_to_ns(hclk, 4 * divider)) {
             s->r.cr |= ADEN;
+            if (group->div4) {
+                adc_event(s, "enable", now, s->r.cr);
+            }
             /* Stabilization budget: one default 12-bit conversion. */
             s->r.ready = s->fault == ADC_READY_STUCK ? INT64_MAX :
-                now + clock_ticks_to_ns(hclk, 30);
+                now + clock_ticks_to_ns(hclk, 15 * divider);
             if (s->fault == ADC_READY_LATE) {
                 /* Finite delay to challenge the age of the ADC5 result. */
                 s->r.ready += 900000;
@@ -448,7 +466,7 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
             return MEMTX_ERROR;
         }
         if (s->number <= 3) {
-            if (s->r.cfgr != TIM2_RISE || ccr != (2 << 16)) {
+            if (s->r.cfgr != TIM2_RISE || ccr != adc_ccr(group)) {
                 return MEMTX_ERROR;
             }
             if (s->number != 3 || group->shunt_fault != G4_SHUNT_ARM) {
@@ -476,7 +494,7 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
         }
         adc_event(s, "stop", now, s->r.cr);
         if (s->number != 3 || group->shunt_fault != G4_SHUNT_STOP) {
-            timer_mod(&s->event, now + clock_ticks_to_ns(hclk, 16));
+            timer_mod(&s->event, now + clock_ticks_to_ns(hclk, 8 * divider));
         }
         break;
     default:
@@ -499,7 +517,7 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
         adc_update(&group->adc1, now);
         adc_update(&group->adc2, now);
         if (((group->adc1.r.cr | group->adc2.r.cr) & (CAL | ADEN)) ||
-            value != (2 << 16)) {
+            value != adc_ccr(group)) {
             return MEMTX_ERROR;
         }
         group->ccr12 = group->triplet_fault == G4_TRIO_CCR ? 1 << 16 : value;
@@ -510,7 +528,7 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
         adc_update(&group->adc4, now);
         adc_update(&group->adc5, now);
         if (((group->adc3.r.cr | group->adc4.r.cr | group->adc5.r.cr) &
-             (CAL | ADEN)) || value != (2 << 16)) {
+             (CAL | ADEN)) || value != adc_ccr(group)) {
             return MEMTX_ERROR;
         }
         group->ccr = value;
@@ -526,6 +544,9 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
         if (s->number != 3 || group->shunt_fault != G4_SHUNT_CLEAR ||
             !s->r.count) {
             s->r.isr &= ~(value & 0x1f);
+            if (group->div4 && s->r.count) {
+                adc_event(s, "clear", now, s->r.isr);
+            }
         }
         if (s->number == 3) {
             bool was_high = group->asserted;

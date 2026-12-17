@@ -677,9 +677,21 @@ static void c1_init(MachineState *machine)
     memory_region_init_alias(&s->alias, OBJECT(s), "c1.boot", &s->flash, 0,
                              FLASH_SIZE);
     memory_region_add_subregion(mem, 0, &s->alias);
-    memory_region_init_ram(&s->sram, NULL, "c1.sram1", SRAM1_SIZE,
-                           &error_fatal);
-    memory_region_add_subregion(mem, SRAM1_BASE, &s->sram);
+    if (machine->ram_size != SRAM1_SIZE) {
+        error_report("C1 requires exactly 80 KiB of SRAM1");
+        exit(EXIT_FAILURE);
+    }
+    if (machine->ram) {
+        if (!s->experiment) {
+            error_report("A C1 SRAM1 backend requires experiment=on");
+            exit(EXIT_FAILURE);
+        }
+        memory_region_add_subregion(mem, SRAM1_BASE, machine->ram);
+    } else {
+        memory_region_init_ram(&s->sram, NULL, "c1.sram1", SRAM1_SIZE,
+                               &error_fatal);
+        memory_region_add_subregion(mem, SRAM1_BASE, &s->sram);
+    }
     memory_region_init_io(&s->rcc, OBJECT(s), &rcc_ops, s, "c1.rcc", 0x400);
     memory_region_add_subregion(mem, RCC_BASE, &s->rcc);
     memory_region_init_io(&s->power.io, OBJECT(s), &power_ops, &s->power,
@@ -847,6 +859,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC1-5, TIM2, SPI1)";
     mc->init = c1_init;
+    mc->default_ram_size = SRAM1_SIZE;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;
 }

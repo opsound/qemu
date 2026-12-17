@@ -484,9 +484,20 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
                                   s->r.complete, s->r.held);
         break;
     case REG | STOP:
-        /* Only the idle, externally armed stop path is modeled. */
-        if (s->number > 3 || !adc_armed(s) || timer_pending(&s->event)) {
+        if (s->number > 3 || !adc_armed(s)) {
             return MEMTX_ERROR;
+        }
+        if (timer_pending(&s->event)) {
+            /*
+             * Only the clock trial permits aborting an active conversion.
+             * Cancel the pending hold/result, preserving existing flags.
+             */
+            if (!group->div4) {
+                return MEMTX_ERROR;
+            }
+            timer_del(&s->event);
+            s->r.sample = 0;
+            adc_event(s, "abort", now, s->r.isr);
         }
         s->r.cr |= STOP;
         if (s->number == 3) {

@@ -27,6 +27,7 @@ struct STM32G4SPI {
     SSIBus *bus;
     uint32_t fault;
     uint32_t frame;
+    bool div32;
 
     struct {
         bool clocked;

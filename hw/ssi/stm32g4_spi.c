@@ -1,6 +1,6 @@
 /*
  * STM32G4 SPI. RM0440 rev 9, chapter 42. Only the polled mode 1 master
- * with one 16-bit frame in flight, full duplex, software NSS, PCLK/16.
+ * with one 16-bit frame in flight, full duplex, software NSS, PCLK/16 or /32.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -17,7 +17,8 @@
 #define CR2          0x04
 #define SR           0x08
 #define DR           0x0c
-#define MASTER       0x031d
+#define MASTER_16    0x031d
+#define MASTER_32    0x0325
 #define SPE          BIT(6)
 #define DS16         0x0f00
 #define RXNE         BIT(0)
@@ -78,13 +79,14 @@ static MemTxResult spi_write(void *opaque, hwaddr offset, uint64_t value,
                              unsigned size, MemTxAttrs attrs)
 {
     STM32G4SPI *s = opaque;
+    uint32_t master = s->div32 ? MASTER_32 : MASTER_16;
 
     if (!s->r.clocked || size != (offset == DR ? 2 : 4) || s->r.complete) {
         return MEMTX_ERROR;
     }
     switch (offset) {
     case CR1:
-        if (value != MASTER && value != (MASTER | SPE)) {
+        if (value != master && value != (master | SPE)) {
             return MEMTX_ERROR;
         }
         s->r.cr1 = value;
@@ -100,13 +102,14 @@ static MemTxResult spi_write(void *opaque, hwaddr offset, uint64_t value,
     case DR: {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-        if (!s->r.connected || s->r.cr1 != (MASTER | SPE) ||
+        if (!s->r.connected || s->r.cr1 != (master | SPE) ||
             s->r.cr2 != DS16) {
             return MEMTX_ERROR;
         }
         /* SSI moves a complete word. Delay RXNE until all clocks elapse. */
         s->r.rx = ssi_transfer(s->bus, value);
-        s->r.complete = now + clock_ticks_to_ns(s->pclk, 16 * 16);
+        s->r.complete = now + clock_ticks_to_ns(s->pclk,
+                                                16 * (s->div32 ? 32 : 16));
         s->r.count++;
         trace_stm32g4_spi_tx(now, s->r.complete, s->r.count, value);
         break;

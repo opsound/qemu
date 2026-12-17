@@ -479,7 +479,7 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         return c1_clock_write(&s->clk, offset, value);
     }
     if (offset == RCC_APB2ENR) {
-        if (value != SPI1EN) {
+        if (value != SPI1EN || (s->clk.proof && s->clk.cfgr != 0xf)) {
             return MEMTX_ERROR;
         }
         if (s->spi_fault != SPI_GATE_MISSING) {
@@ -926,6 +926,7 @@ static void c1_init(MachineState *machine)
         exit(EXIT_FAILURE);
     }
     if (s->clk.fault > CLOCK_BOOST || (s->clk.fault && !s->clk.proof) ||
+        s->rotor.stale > 1 || (s->rotor.stale && !s->clk.proof) ||
         (s->clk.proof && s->experiment)) {
         error_report("Invalid C1 clock proof configuration");
         exit(EXIT_FAILURE);
@@ -945,6 +946,8 @@ static void c1_init(MachineState *machine)
         s->power.cr5 = s->clk.fault == CLOCK_BOOST ? 0 : BIT(8);
         s->tim2.periodic = true;
         s->adc.div4 = true;
+        s->spi.div32 = true;
+        s->rotor.timed = true;
     } else {
         s->clk.timclk = hclk;
     }
@@ -1091,6 +1094,8 @@ static void c1_instance_init(Object *obj)
     s->rotor.diag2 = 0x181;
     s->spi.frame = 1;
     object_property_add_uint32_ptr(obj, "rotor-angle", &s->rotor.angle,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-stale", &s->rotor.stale,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "rotor-diag", &s->rotor.diag,
                                    OBJ_PROP_FLAG_READWRITE);

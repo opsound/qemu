@@ -18,11 +18,17 @@ struct AS5047PState {
     uint32_t diag2;
     uint32_t replace_frame;
     uint32_t replace_word;
+    uint32_t stale;
+    bool timed;
 
     struct {
         uint16_t reply;
         uint16_t cmd;
         unsigned count;
+        unsigned source;
+        int64_t sample;
+        int64_t reset;
+        uint16_t reset_angle;
         bool pending;
         bool seen_diag;
     } r;

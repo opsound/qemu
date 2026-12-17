@@ -9,7 +9,9 @@
 #include "qapi/error.h"
 #include "qemu/host-utils.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/ssi/as5047p.h"
+#include "trace.h"
 
 static uint16_t as5047p_sample(AS5047PState *s)
 {
@@ -22,7 +24,14 @@ static uint16_t as5047p_sample(AS5047PState *s)
         s->r.seen_diag = true;
         break;
     case 0xffff:
-        data = s->angle;
+        if (s->timed && s->stale) {
+            /* Return the angle held at reset, even if the bits match. */
+            s->r.source = 0;
+            s->r.sample = s->r.reset;
+            data = s->r.reset_angle;
+        } else {
+            data = s->angle;
+        }
         break;
     case 0xc000:
         data = 0;
@@ -39,7 +48,15 @@ static int as5047p_cs(SSIPeripheral *dev, bool high)
     AS5047PState *s = AS5047P(dev);
 
     if (high && s->r.pending) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        s->r.source = s->r.count;
+        s->r.sample = now;
         s->r.reply = as5047p_sample(s);
+        if (s->timed) {
+            trace_stm32g4_spi_latch(now, s->r.count, s->r.cmd,
+                                    s->r.source, s->r.sample, s->r.reply);
+        }
         s->r.pending = false;
     }
     return 0;
@@ -57,7 +74,13 @@ static uint32_t as5047p_transfer(SSIPeripheral *dev, uint32_t tx)
     s->r.cmd = tx;
     s->r.pending = true;
     if (++s->r.count == s->replace_frame) {
+        /* A forced wire response did not come from the sensor pipeline. */
         return s->replace_word;
+    }
+    if (s->timed) {
+        trace_stm32g4_spi_shift(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                s->r.count, s->r.source, s->r.sample,
+                                s->r.reply);
     }
     return s->r.reply;
 }
@@ -70,6 +93,9 @@ static void as5047p_reset(Object *obj, ResetType type)
     SSI_PERIPHERAL(s)->cs = true;
     /* The external device may have survived an interrupted transaction. */
     s->r.reply = 0xdead;
+    s->r.reset_angle = s->angle;
+    s->r.reset = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->r.sample = s->r.reset;
 }
 
 static void as5047p_realize(SSIPeripheral *dev, Error **errp)

@@ -149,6 +149,9 @@ static void adc_event(STM32G4Converter *s, const char *name,
 {
     if (s->number == 3) {
         trace_stm32g4_adc3_event(name, now, s->r.count, value);
+    } else if (s->number > 3) {
+        trace_stm32g4_adc45_event(name, now, s->number, s->channel,
+                                  s->r.count, value);
     } else {
         trace_stm32g4_adc12_event(name, now, s->number, s->channel,
                                   s->r.count, value);
@@ -239,6 +242,9 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
         break;
     case DR:
         *value = s->number <= 3 ? adc_data(s, now) : s->r.dr;
+        if (group->div4 && s->number > 3) {
+            adc_event(s, "read", now, *value);
+        }
         if (s->fault != ADC_EOC_STUCK) {
             s->r.isr &= ~EOC;
         }
@@ -404,7 +410,7 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
     uint32_t ccr = s->number <= 2 ? group->ccr12 : group->ccr;
     unsigned divider = group->div4 ? 4 : 2;
 
-    if (group->div4 && (s->number > 3 || group->ccr != adc_ccr(group) ||
+    if (group->div4 && (group->ccr != adc_ccr(group) ||
                         group->ccr12 != adc_ccr(group))) {
         return MEMTX_ERROR;
     }

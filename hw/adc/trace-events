@@ -9,6 +9,7 @@ aspeed_adc_engine_write(uint32_t engine_id, uint64_t addr, uint64_t value) "engi
 
 # stm32g4_adc.c
 stm32g4_adc12_event(const char *kind, int64_t now, unsigned adc, unsigned channel, unsigned seq, uint32_t value) "%s ns=%" PRId64 " adc=%u ch=%u seq=%u value=%u"
+stm32g4_adc45_event(const char *kind, int64_t now, unsigned adc, unsigned channel, unsigned seq, uint32_t value) "%s ns=%" PRId64 " adc=%u ch=%u seq=%u value=%u"
 stm32g4_shunt_source(int64_t now, unsigned adc, unsigned source, unsigned channel, unsigned seq) "ns=%" PRId64 " adc=%u source=%u ch=%u seq=%u"
 stm32g4_adc3_event(const char *kind, int64_t now, uint32_t seq, uint32_t value) "%s ns=%" PRId64 " seq=%" PRIu32 " value=%" PRIu32
 stm32g4_adc_regulator(uint32_t adc, int64_t now) "adc=%" PRIu32 " start_ns=%" PRId64

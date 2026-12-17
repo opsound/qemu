@@ -1,10 +1,10 @@
 /*
- * C1 startup model for STM32G474CE (RM0440, sections 6, 7, 9, 21 and 42).
+ * C1 startup model for STM32G474CE (RM0440, sections 6, 7, 9, 21, 30, 42).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
- * PWR, clock gates, ADC4/5 and SPI1. Unsupported register accesses fault.
+ * PWR, clock gates, ADC4/5, TIM2 and SPI1. Unsupported accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -23,6 +23,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/ssi/as5047p.h"
 #include "hw/ssi/stm32g4_spi.h"
+#include "hw/timer/stm32g4_tim.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "trace.h"
@@ -41,6 +42,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define PWR_DBDIS BIT(14)
 #define HSI_HZ 16000000
 
+#define RCC_CFGR 0x08
+#define TIM2EN BIT(0)
 #define RCC_AHB2ENR 0x4c
 #define RCC_APB1ENR1 0x58
 #define PWREN BIT(28)
@@ -119,6 +122,7 @@ struct C1Machine {
     ARMv7MState armv7m;
     STM32G4ADC adc;
     STM32G4SPI spi;
+    STM32G4Tim tim2;
     AS5047PState rotor;
     qemu_irq cs;
     uint32_t spi_fault;
@@ -202,16 +206,39 @@ static const MemoryRegionOps power_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static void tim2_gate(C1Machine *s, bool enable)
+{
+    if (enable) {
+        s->power.apb |= TIM2EN;
+    } else {
+        s->power.apb &= ~TIM2EN;
+    }
+    power_observe(&s->power);
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->tim2), 0), enable);
+}
+
 static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
                             unsigned size, MemTxAttrs attrs)
 {
     C1Machine *s = opaque;
 
     switch (offset) {
+    case RCC_CFGR:
+        /* HSI16, undivided. Inject a prior owner at timer handoff. */
+        if (s->tim2.fault == G4_TIM_PRECLOCKED && !(s->power.apb & TIM2EN)) {
+            tim2_gate(s, true);
+        }
+        *data = s->tim2.fault == G4_TIM_DIVIDED ? 0x405 : 5;
+        break;
     case RCC_AHB2ENR:
         *data = s->ahb2enr;
         break;
     case RCC_APB1ENR1:
+        if (s->tim2.fault == G4_TIM_LOST_GATE &&
+            (s->power.apb & TIM2EN) && s->tim2.r.due &&
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->tim2.r.due) {
+            tim2_gate(s, false);
+        }
         *data = s->power.apb;
         break;
     case RCC_APB2ENR:
@@ -242,6 +269,13 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_OK;
     }
     if (offset == RCC_APB1ENR1) {
+        if ((s->power.apb & PWREN) && !(s->power.apb & TIM2EN) &&
+            value == (s->power.apb | TIM2EN)) {
+            if (s->tim2.fault != G4_TIM_NO_GATE) {
+                tim2_gate(s, true);
+            }
+            return MEMTX_OK;
+        }
         if (value != (s->power.apb | PWREN)) {
             return MEMTX_ERROR;
         }
@@ -616,6 +650,9 @@ static void c1_init(MachineState *machine)
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
+    qdev_connect_clock_in(DEVICE(&s->tim2), "timclk", hclk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->tim2), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->tim2), 0, 0x40000000);
     qdev_connect_clock_in(DEVICE(&s->spi), "pclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->spi), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi), 0, 0x40013000);
@@ -646,6 +683,9 @@ static void c1_instance_init(Object *obj)
 {
     C1Machine *s = C1_MACHINE(obj);
 
+    object_initialize_child(obj, "tim2", &s->tim2, TYPE_STM32G4_TIM);
+    object_property_add_uint32_ptr(obj, "timer-fault", &s->tim2.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_initialize_child(obj, "spi1", &s->spi, TYPE_STM32G4_SPI);
     object_initialize_child(obj, "rotor", &s->rotor, TYPE_AS5047P);
     s->rotor.angle = 0x1234;
@@ -709,7 +749,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC4/5 and SPI1 subset)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC4/5, TIM2, SPI1)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

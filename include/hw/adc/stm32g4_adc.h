@@ -56,6 +56,19 @@ enum {
     G4_SHUNT_OLD_DATA,
 };
 
+enum {
+    G4_IRQ_NORMAL,
+    G4_IRQ_SETUP,
+    G4_IRQ_DROP_FIRST,
+    G4_IRQ_STALE,
+    G4_IRQ_DROP_SECOND,
+    G4_IRQ_SPURIOUS,
+    G4_IRQ_DELAY,
+    G4_IRQ_REPEAT,
+    G4_IRQ_HELD,
+    G4_IRQ_CLEAR,
+};
+
 typedef struct STM32G4Converter {
     unsigned number;
     unsigned channel;
@@ -89,6 +102,11 @@ struct STM32G4ADC {
     bool clocked;
     uint32_t ccr;
     uint32_t shunt_fault;
+    uint32_t irq_fault;
+    uint32_t ier;
+    qemu_irq irq;
+    bool asserted;
+    QEMUTimer inject;
     bool seen_trgo;
     QEMUTimer edge;
     QEMUTimer event;

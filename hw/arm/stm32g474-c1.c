@@ -687,6 +687,7 @@ static void c1_init(MachineState *machine)
     qdev_connect_clock_in(arm, "refclk", refclk);
     object_property_set_link(OBJECT(arm), "memory", OBJECT(mem), &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(arm), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(&s->adc), 0, qdev_get_gpio_in(arm, 47));
 
     qemu_register_reset(c1_reset, s);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, FLASH_BASE,
@@ -728,6 +729,8 @@ static void c1_instance_init(Object *obj)
     object_property_add_uint32_ptr(obj, "adc3-first", &s->adc.adc3.first,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "adc3-fault", &s->adc.shunt_fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc3-irq-fault", &s->adc.irq_fault,
                                    OBJ_PROP_FLAG_READWRITE);
     s->adc.adc4.code = 719;
     s->adc.adc4.first = 4095;

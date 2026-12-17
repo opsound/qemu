@@ -1,5 +1,5 @@
 /*
- * STM32G4 single-ended regular ADC, polled, synchronous HCLK/2.
+ * STM32G4 single-ended regular ADC, synchronous HCLK/2.
  * RM0440 rev 9 ch. 21, DS12288 ADC characteristics, ES0430 rev 10 2.7.9.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -10,6 +10,7 @@
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/adc/stm32g4_adc.h"
+#include "hw/core/irq.h"
 #include "hw/core/qdev-clock.h"
 #include "trace.h"
 
@@ -44,6 +45,44 @@
 static bool adc3_armed(STM32G4Converter *s)
 {
     return s->r.cfgr == TIM2_RISE && (s->r.cr & (START | STOP)) == START;
+}
+
+static void adc3_line(STM32G4ADC *s, bool level)
+{
+    if (s->asserted != level) {
+        s->asserted = level;
+        trace_stm32g4_adc3_event("irq", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                                 s->adc3.r.count, level);
+        qemu_set_irq(s->irq, level);
+    }
+}
+
+/* Faults perturb the peripheral line, never the interrupt controller. */
+static void adc3_irq_update(STM32G4ADC *s)
+{
+    unsigned count = s->adc3.r.count;
+    bool level = s->adc3.r.isr & s->ier;
+
+    if ((count == 1 && s->irq_fault == G4_IRQ_DROP_FIRST) ||
+        (count == 2 && s->irq_fault == G4_IRQ_DROP_SECOND)) {
+        level = false;
+    } else if (count == 2 && s->irq_fault == G4_IRQ_HELD && s->asserted) {
+        level = true;
+    } else if (count == 2 && s->irq_fault == G4_IRQ_DELAY &&
+               timer_pending(&s->inject)) {
+        level = false;
+    }
+    adc3_line(s, level);
+}
+
+static void adc3_inject(void *opaque)
+{
+    STM32G4ADC *s = opaque;
+
+    if (s->irq_fault != G4_IRQ_DELAY) {
+        adc3_line(s, true);
+    }
+    adc3_irq_update(s);
 }
 
 static void adc_finish(STM32G4Converter *s)
@@ -135,7 +174,7 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
         if (s->number != 3) {
             return MEMTX_ERROR;
         }
-        *value = offset == CFGR ? s->r.cfgr : 0;
+        *value = offset == CFGR ? s->r.cfgr : offset == IER ? group->ier : 0;
         break;
     case SMPR1:
         *value = s->r.smpr;
@@ -216,6 +255,10 @@ static void adc3_event(void *opaque)
             s->r.cr &= ~START;
         }
         trace_stm32g4_adc3_event("result", now, s->r.count, s->r.isr);
+        if (group->irq_fault == G4_IRQ_DELAY && s->r.count == 2) {
+            timer_mod(&group->inject, now + 40000);
+        }
+        adc3_irq_update(group);
     }
 }
 
@@ -260,6 +303,13 @@ static void adc3_trgo(void *opaque, int pin, int level)
         return;
     }
     adc3_edge(group);
+    if (s->r.count == 2) {
+        if (group->irq_fault == G4_IRQ_STALE) {
+            adc3_inject(group);
+        } else if (group->irq_fault == G4_IRQ_SPURIOUS) {
+            timer_mod(&group->inject, now + 40000);
+        }
+    }
     if (group->shunt_fault == G4_SHUNT_DUPLICATE && s->r.count == 1) {
         timer_mod(&group->edge, now + 1000);
     }
@@ -389,6 +439,26 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
             !s->r.count) {
             s->r.isr &= ~(value & 0x1f);
         }
+        if (s->number == 3) {
+            bool was_high = group->asserted;
+
+            adc3_irq_update(group);
+            if (group->irq_fault == G4_IRQ_REPEAT && s->r.count == 2 &&
+                was_high && !group->asserted) {
+                adc3_inject(group);
+            }
+        }
+        break;
+    case IER:
+        /* RM0440 21.7.2: writable only while ADSTART is clear. */
+        if (s->number != 3 || (value & ~(EOS | OVR))) {
+            return MEMTX_ERROR;
+        }
+        if (!(s->r.cr & START) &&
+            group->irq_fault != (value ? G4_IRQ_SETUP : G4_IRQ_CLEAR)) {
+            group->ier = value;
+            adc3_irq_update(group);
+        }
         break;
     case CFGR:
         if (s->number != 3 || (s->r.cr & START) || value != TIM2_RISE) {
@@ -431,6 +501,8 @@ static void adc_reset(Object *obj, ResetType type)
 
     timer_del(&s->edge);
     timer_del(&s->event);
+    timer_del(&s->inject);
+    s->ier = 0;
     s->seen_trgo = false;
     memset(&s->adc3.r, 0, sizeof(s->adc3.r));
     s->adc3.r.cfgr = JQDIS;
@@ -443,6 +515,11 @@ static void adc_reset(Object *obj, ResetType type)
     s->adc4.r.cr = s->adc5.r.cr = DEEP;
     s->ccr = 0;
     s->clocked = false;
+}
+
+static void adc_reset_hold(Object *obj, ResetType type)
+{
+    adc3_irq_update(STM32G4_ADC(obj));
 }
 
 static void adc_gate(void *opaque, int pin, int level)
@@ -466,9 +543,11 @@ static void adc_init(Object *obj)
     qdev_init_gpio_in(DEVICE(s), adc_gate, 1);
     timer_init_ns(&s->edge, QEMU_CLOCK_VIRTUAL, adc3_edge, s);
     timer_init_ns(&s->event, QEMU_CLOCK_VIRTUAL, adc3_event, s);
+    timer_init_ns(&s->inject, QEMU_CLOCK_VIRTUAL, adc3_inject, s);
     qdev_init_gpio_in_named(DEVICE(s), adc3_trgo, "tim2-trgo", 1);
     memory_region_init_io(&s->io, obj, &adc_ops, s, TYPE_STM32G4_ADC, 0x380);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
+    sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
 }
 
 static void adc_realize(DeviceState *dev, Error **errp)
@@ -483,6 +562,7 @@ static void adc_realize(DeviceState *dev, Error **errp)
     };
 
     if (!clock_has_source(s->hclk) || s->shunt_fault >= ARRAY_SIZE(faults) ||
+        s->irq_fault > G4_IRQ_CLEAR ||
         s->adc3.first > 4095 || s->adc3.code > 4095 ||
         s->adc4.first > 4095 || s->adc4.code > 4095 ||
         s->adc5.first > 4095 || s->adc5.code > 4095 ||
@@ -504,6 +584,7 @@ static void adc_class_init(ObjectClass *oc, const void *data)
     dc->realize = adc_realize;
     dc->user_creatable = false;
     rc->phases.enter = adc_reset;
+    rc->phases.hold = adc_reset_hold;
 }
 
 static const TypeInfo adc_info = {

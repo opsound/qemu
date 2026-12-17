@@ -105,4 +105,5 @@ bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u 
 stm32g4_c1_cs(int64_t now, bool driven, bool request, bool high, bool ready) "ns=%" PRId64 " driven=%d request=%d high=%d ready=%d"
 stm32g4_c1_pads(int64_t now, uint32_t gate, uint32_t owned, uint32_t contested, uint32_t high, uint32_t input) "ns=%" PRId64 " gate=%u owned=0x%x contested=0x%x high=0x%x input=0x%x"
 stm32g4_c1_nfault(int64_t enable_ns, int64_t sample_ns, bool low) "enable_ns=%" PRId64 " sample_ns=%" PRId64 " low=%d"
+stm32g4_c1_clock(int64_t now, const char *event, uint32_t cr, uint32_t pll, uint32_t cfgr, uint32_t acr, unsigned hz, unsigned tim_hz) "ns=%" PRId64 " event=%s cr=0x%x pll=0x%x cfgr=0x%x acr=0x%x hz=%u tim_hz=%u"
 stm32g4_c1_power(int64_t now, uint32_t apb, uint32_t cr3) "ns=%" PRId64 " apb=0x%x cr3=0x%x"

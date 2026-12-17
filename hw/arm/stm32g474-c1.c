@@ -45,7 +45,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define PWR_DBDIS BIT(14)
 #define HSI_HZ 16000000
 
+#define RCC_CR 0x00
 #define RCC_CFGR 0x08
+#define RCC_PLLCFGR 0x0c
 #define TIM2EN BIT(0)
 #define USART2EN BIT(17)
 #define FDCANEN BIT(25)
@@ -105,6 +107,159 @@ enum {
     SPI_PRELOAD_MISSING,
 };
 
+enum {
+    CLOCK_NORMAL,
+    CLOCK_FLASH_DROP,
+    CLOCK_NO_LOCK,
+    CLOCK_NO_SWITCH,
+    CLOCK_TIMER_HSI,
+    CLOCK_BOOST,
+};
+
+typedef struct C1Clock {
+    MemoryRegion flash;
+    Clock *hclk;
+    Clock *refclk;
+    Clock *timclk;
+    QEMUTimer lock;
+    QEMUTimer select;
+    int64_t switched;
+    uint32_t cr;
+    uint32_t cfgr;
+    uint32_t pll;
+    uint32_t acr;
+    uint32_t fault;
+    bool proof;
+} C1Clock;
+
+/*
+ * RM0440 table 9 and sections 7.2.7 and 7.4.1-4. Model only HSI16 and one
+ * PLL configuration in normal Range 1, unity APB prescalers. Lock and
+ * SWS delays are synthetic virtual time, independent of CPU throughput.
+ */
+static void c1_clock_event(C1Clock *c, const char *event)
+{
+    unsigned hz = c->cfgr & BIT(3) ? HSI_HZ / 2 * 36 / 2 : HSI_HZ;
+    unsigned tim_hz;
+
+    if (c->cfgr & BIT(7)) {
+        hz /= 2;
+    }
+    tim_hz = c->fault == CLOCK_TIMER_HSI ? HSI_HZ : hz;
+    clock_update_hz(c->hclk, hz);
+    clock_update_hz(c->refclk, hz / 8);
+    clock_update_hz(c->timclk, tim_hz);
+    trace_stm32g4_c1_clock(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), event,
+                            c->cr, c->pll, c->cfgr, c->acr, hz, tim_hz);
+}
+
+static void c1_clock_reset(C1Clock *c)
+{
+    timer_del(&c->lock);
+    timer_del(&c->select);
+    c->switched = 0;
+    c->cr = 0x500;
+    c->pll = 0x1000;
+    c->cfgr = 5;
+    c->acr = 0x40601;
+    c1_clock_event(c, "reset");
+}
+
+static void c1_pll_lock(void *opaque)
+{
+    C1Clock *c = opaque;
+
+    c->cr |= BIT(25);
+    c1_clock_event(c, "locked");
+}
+
+static void c1_pll_select(void *opaque)
+{
+    C1Clock *c = opaque;
+
+    c->cfgr |= BIT(3);
+    c->switched = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    c1_clock_event(c, "switched");
+}
+
+static MemTxResult c1_clock_write(C1Clock *c, hwaddr offset, uint64_t value)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (offset == RCC_PLLCFGR) {
+        /* HSI16 / M2 * N36 / R2. Enable R separately after lock. */
+        if ((c->cr == 0x500 && c->acr == 0x40604 && value == 0x2412) ||
+            (c->cr == 0x3000500 && c->cfgr == 5 && value == 0x1002412)) {
+            c->pll = value;
+            c1_clock_event(c, "pll");
+            return MEMTX_OK;
+        }
+    } else if (offset == RCC_CR) {
+        if (c->cr == 0x500 && c->pll == 0x2412 && value == 0x1000500) {
+            c->cr = value;
+            if (c->fault != CLOCK_NO_LOCK) {
+                timer_mod(&c->lock, now + 16000);
+            }
+            c1_clock_event(c, "enable");
+            return MEMTX_OK;
+        }
+    } else if (offset == RCC_CFGR && c->pll == 0x1002412) {
+        if (c->cfgr == 5 && value == 0x85) {
+            c->cfgr = value;
+            c1_clock_event(c, "divide");
+            return MEMTX_OK;
+        }
+        if (c->cfgr == 0x85 && value == 0x87) {
+            c->cfgr = value;
+            if (c->fault != CLOCK_NO_SWITCH) {
+                timer_mod(&c->select, now + 1000);
+            }
+            c1_clock_event(c, "select");
+            return MEMTX_OK;
+        }
+        if (c->cfgr == 0x8f && value == 0xf && now - c->switched >= 1000) {
+            c->cfgr = value;
+            c1_clock_event(c, "full");
+            return MEMTX_OK;
+        }
+    }
+    return MEMTX_ERROR;
+}
+
+static MemTxResult flash_read(void *opaque, hwaddr offset, uint64_t *data,
+                              unsigned size, MemTxAttrs attrs)
+{
+    C1Clock *c = opaque;
+
+    if (offset) {
+        return MEMTX_ERROR;
+    }
+    *data = c->acr;
+    return MEMTX_OK;
+}
+
+static MemTxResult flash_write(void *opaque, hwaddr offset, uint64_t value,
+                               unsigned size, MemTxAttrs attrs)
+{
+    C1Clock *c = opaque;
+
+    if (offset || value != 0x40604 || c->cr != 0x500) {
+        return MEMTX_ERROR;
+    }
+    if (c->fault != CLOCK_FLASH_DROP) {
+        c->acr = value;
+    }
+    c1_clock_event(c, "latency");
+    return MEMTX_OK;
+}
+
+static const MemoryRegionOps flash_ops = {
+    .read_with_attrs = flash_read,
+    .write_with_attrs = flash_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 typedef struct C1Power {
     MemoryRegion io;
     uint32_t initial_cr3;
@@ -112,6 +267,8 @@ typedef struct C1Power {
     uint32_t apb;
     uint32_t cr3;
     bool written;
+    bool proof;
+    uint32_t cr5;
 } C1Power;
 
 typedef struct C1Port {
@@ -145,6 +302,7 @@ struct C1Machine {
     MemoryRegion *usart2;
     bool experiment;
     MemoryRegion rcc;
+    C1Clock clk;
     C1Power power;
     C1Port a;
     C1Port b;
@@ -173,7 +331,26 @@ static MemTxResult power_read(void *opaque, hwaddr offset, uint64_t *data,
 {
     C1Power *p = opaque;
 
-    if (offset != PWR_CR3 || !(p->apb & PWREN)) {
+    if (!(p->apb & PWREN)) {
+        return MEMTX_ERROR;
+    }
+    if (p->proof && offset != PWR_CR3) {
+        switch (offset) {
+        case 0: /* CR1, Range 1 */
+            *data = 0x200;
+            break;
+        case 0x14: /* SR2, regulator ready */
+            *data = 0;
+            break;
+        case 0x80: /* CR5, R1MODE retained across system reset */
+            *data = p->cr5;
+            break;
+        default:
+            return MEMTX_ERROR;
+        }
+        return MEMTX_OK;
+    }
+    if (offset != PWR_CR3) {
         return MEMTX_ERROR;
     }
     *data = p->cr3;
@@ -235,7 +412,18 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
     C1Machine *s = opaque;
 
     switch (offset) {
+    case RCC_CR:
+    case RCC_PLLCFGR:
+        if (!s->clk.proof) {
+            return MEMTX_ERROR;
+        }
+        *data = offset == RCC_CR ? s->clk.cr : s->clk.pll;
+        break;
     case RCC_CFGR:
+        if (s->clk.proof) {
+            *data = s->clk.cfgr;
+            break;
+        }
         /* Keep FDCAN2 and TIM2 clock challenges independent. */
         if (s->fdcan2.r.connected || (s->power.apb & FDCANEN)) {
             if (s->fdcan2.fault == G4_FDCAN_PRECLOCKED &&
@@ -287,6 +475,9 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
 {
     C1Machine *s = opaque;
 
+    if (s->clk.proof && offset <= RCC_PLLCFGR) {
+        return c1_clock_write(&s->clk, offset, value);
+    }
     if (offset == RCC_APB2ENR) {
         if (value != SPI1EN) {
             return MEMTX_ERROR;
@@ -322,6 +513,9 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         }
         if ((s->power.apb & PWREN) && !(s->power.apb & TIM2EN) &&
             value == (s->power.apb | TIM2EN)) {
+            if (s->clk.proof && s->clk.cfgr != 0xf) {
+                return MEMTX_ERROR;
+            }
             if (s->tim2.fault != G4_TIM_NO_GATE) {
                 tim2_gate(s, true);
             }
@@ -652,6 +846,9 @@ static void c1_reset(void *opaque)
     C1Machine *s = opaque;
 
     /* System reset leaves the backup domain and external faults intact. */
+    if (s->clk.proof) {
+        c1_clock_reset(&s->clk);
+    }
     s->ahb2enr = 0;
     s->apb2 = 0;
     s->ccipr = 0;
@@ -724,6 +921,28 @@ static void c1_init(MachineState *machine)
         error_report("Invalid C1 GPIOB or nFAULT input");
         exit(EXIT_FAILURE);
     }
+    if (s->clk.fault > CLOCK_BOOST || (s->clk.fault && !s->clk.proof) ||
+        (s->clk.proof && s->experiment)) {
+        error_report("Invalid C1 clock proof configuration");
+        exit(EXIT_FAILURE);
+    }
+    if (s->clk.proof) {
+        s->clk.hclk = hclk;
+        s->clk.refclk = refclk;
+        s->clk.timclk = clock_new(OBJECT(s), "TIMCLK");
+        clock_set_hz(s->clk.timclk, HSI_HZ);
+        timer_init_ns(&s->clk.lock, QEMU_CLOCK_VIRTUAL, c1_pll_lock, &s->clk);
+        timer_init_ns(&s->clk.select, QEMU_CLOCK_VIRTUAL, c1_pll_select,
+                      &s->clk);
+        memory_region_init_io(&s->clk.flash, OBJECT(s), &flash_ops, &s->clk,
+                              "c1.flash.acr", 0x400);
+        memory_region_add_subregion(mem, 0x40022000, &s->clk.flash);
+        s->power.proof = true;
+        s->power.cr5 = s->clk.fault == CLOCK_BOOST ? 0 : BIT(8);
+        s->tim2.periodic = true;
+    } else {
+        s->clk.timclk = hclk;
+    }
     clock_set_hz(hclk, HSI_HZ);
     clock_set_hz(refclk, HSI_HZ / 8);
 
@@ -763,7 +982,7 @@ static void c1_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->fdcan2), 1, 0x4000a750);
     s->tim2.drop_psc = s->adc.triplet_fault == G4_TRIO_PSC;
     s->tim2.skip_reload = s->adc.triplet_fault == G4_TRIO_RELOAD;
-    qdev_connect_clock_in(DEVICE(&s->tim2), "timclk", hclk);
+    qdev_connect_clock_in(DEVICE(&s->tim2), "timclk", s->clk.timclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->tim2), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->tim2), 0, 0x40000000);
     qdev_connect_clock_in(DEVICE(&s->spi), "pclk", hclk);
@@ -812,6 +1031,16 @@ static void c1_init(MachineState *machine)
                        FLASH_SIZE);
 }
 
+static bool c1_get_clock_proof(Object *obj, Error **errp)
+{
+    return C1_MACHINE(obj)->clk.proof;
+}
+
+static void c1_set_clock_proof(Object *obj, bool enable, Error **errp)
+{
+    C1_MACHINE(obj)->clk.proof = enable;
+}
+
 static bool c1_get_experiment(Object *obj, Error **errp)
 {
     return C1_MACHINE(obj)->experiment;
@@ -826,6 +1055,10 @@ static void c1_instance_init(Object *obj)
 {
     C1Machine *s = C1_MACHINE(obj);
 
+    object_property_add_bool(obj, "clock-proof", c1_get_clock_proof,
+                             c1_set_clock_proof);
+    object_property_add_uint32_ptr(obj, "clock-fault", &s->clk.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add_bool(obj, "experiment", c1_get_experiment,
                              c1_set_experiment);
     object_initialize_child(obj, "fdcan2", &s->fdcan2, TYPE_STM32G4_FDCAN);

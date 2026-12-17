@@ -1,10 +1,10 @@
 /*
- * C1 startup model for STM32G474CE (RM0440, sections 6, 7, 9, 21, 30, 42).
+ * C1 startup model for STM32G474CE (RM0440, sections 6, 7, 9, 21, 30, 42, 44).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
- * PWR, clock gates, ADC1-5, TIM2 and SPI1. Unsupported accesses fault.
+ * PWR, clock gates, ADC1-5, TIM2, SPI1 and silent FDCAN2 reception.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -22,6 +22,7 @@
 #include "hw/core/boards.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/net/stm32g4_fdcan.h"
 #include "hw/ssi/as5047p.h"
 #include "hw/ssi/stm32g4_spi.h"
 #include "hw/timer/stm32g4_tim.h"
@@ -47,6 +48,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define RCC_CFGR 0x08
 #define TIM2EN BIT(0)
 #define USART2EN BIT(17)
+#define FDCANEN BIT(25)
+#define RCC_CCIPR 0x88
+#define FDCANSEL_PCLK (2u << 24)
 #define RCC_AHB2ENR 0x4c
 #define RCC_APB1ENR1 0x58
 #define PWREN BIT(28)
@@ -127,6 +131,8 @@ struct C1Machine {
     STM32G4ADC adc;
     STM32G4SPI spi;
     STM32G4Tim tim2;
+    STM32G4FDCAN fdcan2;
+    uint32_t ccipr;
     AS5047PState rotor;
     qemu_irq cs;
     uint32_t spi_fault;
@@ -254,6 +260,9 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
     case RCC_APB2ENR:
         *data = s->apb2;
         break;
+    case RCC_CCIPR:
+        *data = s->ccipr;
+        break;
     case RCC_BDCR:
         *data = s->bdcr;
         break;
@@ -278,7 +287,24 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         }
         return MEMTX_OK;
     }
+    if (offset == RCC_CCIPR) {
+        if ((s->power.apb & FDCANEN) || (value && value != FDCANSEL_PCLK)) {
+            return MEMTX_ERROR;
+        }
+        s->ccipr = value;
+        return MEMTX_OK;
+    }
     if (offset == RCC_APB1ENR1) {
+        if (value == (s->power.apb ^ FDCANEN)) {
+            if (s->ccipr != FDCANSEL_PCLK) {
+                return MEMTX_ERROR;
+            }
+            s->power.apb = value;
+            power_observe(&s->power);
+            qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->fdcan2), 0),
+                         (value & FDCANEN) != 0);
+            return MEMTX_OK;
+        }
         if (s->usart2 && value == (s->power.apb | USART2EN)) {
             s->power.apb = value;
             memory_region_set_enabled(s->usart2, true);
@@ -399,7 +425,7 @@ static void rotor_pins(C1Machine *s)
     bool request = s->b.odr & PB2;
     bool high = cs_high(s);
     bool ready = driven && (s->power.cr3 & PWR_DBDIS) && !s->b.pupdr &&
-        s->b.afrl == 0x00050000 && s->a.afrl == 0x50500000 &&
+        extract32(s->b.afrl, 16, 4) == 5 && s->a.afrl == 0x50500000 &&
         extract32(s->b.moder, 8, 2) == 2 &&
         extract32(s->a.moder, 10, 2) == 2 &&
         extract32(s->a.moder, 14, 2) == 2;
@@ -500,12 +526,26 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
     return MEMTX_OK;
 }
 
+static void fdcan_pins(C1Machine *s)
+{
+    bool connected = extract32(s->b.moder, 10, 2) == 2 &&
+                     extract32(s->b.afrl, 20, 4) == 9;
+
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->fdcan2), 1), connected);
+}
+
 static MemTxResult gpio_b_write(C1Machine *s, hwaddr offset, uint32_t value)
 {
     C1Port *p = &s->b;
 
     switch (offset) {
     case GPIO_MODER:
+        if ((p->moder ^ value) == BIT(10) && (value & BIT(11))) {
+            /* PB5 only. Leave the PB6 TX pin in its reset state. */
+            p->moder = value;
+            fdcan_pins(s);
+            return MEMTX_OK;
+        }
         if (value == (p->moder & ~PB13_MODE)) {
             if (s->b_fault != B_MODE_STUCK) {
                 p->moder = value;
@@ -533,6 +573,12 @@ static MemTxResult gpio_b_write(C1Machine *s, hwaddr offset, uint32_t value)
         p->pupdr = value;
         break;
     case GPIO_AFRL:
+        if ((p->afrl ^ value) == 0x00900000 &&
+            (value == 0x00950000 || value == 0x00050000)) {
+            p->afrl = value;
+            fdcan_pins(s);
+            return MEMTX_OK;
+        }
         if (value != 0x00050000) {
             return MEMTX_ERROR;
         }
@@ -598,6 +644,7 @@ static void c1_reset(void *opaque)
     /* System reset leaves the backup domain and external faults intact. */
     s->ahb2enr = 0;
     s->apb2 = 0;
+    s->ccipr = 0;
     s->cs_preloaded = false;
     s->driver_low = false;
     s->b.odr = 0;
@@ -700,6 +747,10 @@ static void c1_init(MachineState *machine)
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
+    qdev_connect_clock_in(DEVICE(&s->fdcan2), "pclk", hclk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->fdcan2), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->fdcan2), 0, 0x40006800);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->fdcan2), 1, 0x4000a750);
     s->tim2.drop_psc = s->adc.triplet_fault == G4_TRIO_PSC;
     s->tim2.skip_reload = s->adc.triplet_fault == G4_TRIO_RELOAD;
     qdev_connect_clock_in(DEVICE(&s->tim2), "timclk", hclk);
@@ -767,6 +818,21 @@ static void c1_instance_init(Object *obj)
 
     object_property_add_bool(obj, "experiment", c1_get_experiment,
                              c1_set_experiment);
+    object_initialize_child(obj, "fdcan2", &s->fdcan2, TYPE_STM32G4_FDCAN);
+    object_property_add_uint32_ptr(obj, "fdcan-generation",
+                                   &s->fdcan2.generation,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "fdcan-id", &s->fdcan2.id,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "fdcan-dlc", &s->fdcan2.dlc,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "fdcan-fault", &s->fdcan2.fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    for (int i = 0; i < ARRAY_SIZE(s->fdcan2.data); i++) {
+        g_autofree char *name = g_strdup_printf("fdcan-data%d", i);
+        object_property_add_uint32_ptr(obj, name, &s->fdcan2.data[i],
+                                       OBJ_PROP_FLAG_READWRITE);
+    }
     object_initialize_child(obj, "tim2", &s->tim2, TYPE_STM32G4_TIM);
     object_property_add_uint32_ptr(obj, "timer-fault", &s->tim2.fault,
                                    OBJ_PROP_FLAG_READWRITE);
@@ -875,7 +941,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC1-5, TIM2, SPI1)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC1-5, TIM2, SPI1, FDCAN2)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

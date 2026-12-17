@@ -18,6 +18,7 @@
 #include "hw/core/irq.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
+#include "hw/char/stm32l4x5_usart.h"
 #include "hw/core/boards.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -26,6 +27,7 @@
 #include "hw/timer/stm32g4_tim.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
+#include "system/system.h"
 #include "trace.h"
 
 #define TYPE_C1_MACHINE MACHINE_TYPE_NAME("mc-c1")
@@ -44,6 +46,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 
 #define RCC_CFGR 0x08
 #define TIM2EN BIT(0)
+#define USART2EN BIT(17)
 #define RCC_AHB2ENR 0x4c
 #define RCC_APB1ENR1 0x58
 #define PWREN BIT(28)
@@ -133,6 +136,8 @@ struct C1Machine {
     MemoryRegion flash;
     MemoryRegion alias;
     MemoryRegion sram;
+    MemoryRegion *usart2;
+    bool experiment;
     MemoryRegion rcc;
     C1Power power;
     C1Port a;
@@ -274,6 +279,11 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_OK;
     }
     if (offset == RCC_APB1ENR1) {
+        if (s->usart2 && value == (s->power.apb | USART2EN)) {
+            s->power.apb = value;
+            memory_region_set_enabled(s->usart2, true);
+            return MEMTX_OK;
+        }
         if ((s->power.apb & PWREN) && !(s->power.apb & TIM2EN) &&
             value == (s->power.apb | TIM2EN)) {
             if (s->tim2.fault != G4_TIM_NO_GATE) {
@@ -595,6 +605,9 @@ static void c1_reset(void *opaque)
     s->b.pupdr = 0x100;
     s->a.afrl = s->b.afrl = 0;
     s->power.apb = 0x400;
+    if (s->usart2) {
+        memory_region_set_enabled(s->usart2, false);
+    }
     s->power.cr3 = s->power.initial_cr3;
     s->power.written = false;
     power_observe(&s->power);
@@ -704,15 +717,44 @@ static void c1_init(MachineState *machine)
     sysbus_realize(SYS_BUS_DEVICE(arm), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(&s->adc), 0, qdev_get_gpio_in(arm, 47));
 
+    /*
+     * Optional test connection. The L4 and G4 share the basic USART
+     * register layout. Model neither pin routing nor line timing.
+     */
+    if (s->experiment) {
+        DeviceState *dev = qdev_new(TYPE_STM32L4X5_USART);
+        SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+
+        qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+        qdev_connect_clock_in(dev, "clk", hclk);
+        sysbus_realize_and_unref(bus, &error_fatal);
+        s->usart2 = sysbus_mmio_get_region(bus, 0);
+        memory_region_set_enabled(s->usart2, false);
+        sysbus_mmio_map(bus, 0, 0x40004400);
+        sysbus_connect_irq(bus, 0, qdev_get_gpio_in(arm, 38));
+    }
+
     qemu_register_reset(c1_reset, s);
     armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename, FLASH_BASE,
                        FLASH_SIZE);
+}
+
+static bool c1_get_experiment(Object *obj, Error **errp)
+{
+    return C1_MACHINE(obj)->experiment;
+}
+
+static void c1_set_experiment(Object *obj, bool enable, Error **errp)
+{
+    C1_MACHINE(obj)->experiment = enable;
 }
 
 static void c1_instance_init(Object *obj)
 {
     C1Machine *s = C1_MACHINE(obj);
 
+    object_property_add_bool(obj, "experiment", c1_get_experiment,
+                             c1_set_experiment);
     object_initialize_child(obj, "tim2", &s->tim2, TYPE_STM32G4_TIM);
     object_property_add_uint32_ptr(obj, "timer-fault", &s->tim2.fault,
                                    OBJ_PROP_FLAG_READWRITE);

@@ -574,6 +574,7 @@ config STM32G474_C1
     bool
     depends on TCG && ARM
     select ARM_V7M
+    select STM32L4X5_USART
     select SSI
     select GENERIC_LOADER
 

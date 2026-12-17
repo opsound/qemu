@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
- * PWR, clock gates, ADC4/5, TIM2 and SPI1. Unsupported accesses fault.
+ * PWR, clock gates, ADC3/4/5, TIM2 and SPI1. Unsupported accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -234,6 +234,10 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
         *data = s->ahb2enr;
         break;
     case RCC_APB1ENR1:
+        if (s->adc.shunt_fault == G4_SHUNT_GATE && s->adc.adc3.r.count &&
+            (s->power.apb & TIM2EN) && !s->adc.adc3.r.isr) {
+            tim2_gate(s, false);
+        }
         if (s->tim2.fault == G4_TIM_LOST_GATE &&
             (s->power.apb & TIM2EN) && s->tim2.r.due &&
             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->tim2.r.due) {
@@ -404,9 +408,15 @@ static MemTxResult gpio_b_read(C1Machine *s, hwaddr offset, uint64_t *data)
     switch (offset) {
     case GPIO_MODER:
         *data = s->b.moder;
+        if (s->adc.seen_trgo && s->adc.shunt_fault == G4_SHUNT_MODE) {
+            *data &= ~(3u << 2);
+        }
         break;
     case GPIO_PUPDR:
         *data = s->b.pupdr | (s->b_fault == B_PULL_PRESENT ? BIT(26) : 0);
+        if (s->adc.seen_trgo && s->adc.shunt_fault == G4_SHUNT_PULL) {
+            *data |= BIT(2);
+        }
         break;
     case GPIO_AFRL:
         *data = s->b.afrl;
@@ -417,6 +427,8 @@ static MemTxResult gpio_b_read(C1Machine *s, hwaddr offset, uint64_t *data)
     case GPIO_IDR: {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         bool low = s->nfault_low || s->driver_low ||
+                   (s->adc.shunt_fault == G4_SHUNT_NFAULT &&
+                    s->adc.adc3.r.count == 2) ||
                    (s->enable_low_ns >= 0 &&
                     now - s->enable_low_ns < (int64_t)s->nfault_us * 1000);
 
@@ -660,7 +672,9 @@ static void c1_init(MachineState *machine)
     s->cs = qdev_get_gpio_in_named(DEVICE(&s->rotor), SSI_GPIO_CS, 0);
     qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000500);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000400);
+    qdev_connect_gpio_out_named(DEVICE(&s->tim2), "trgo", 0,
+        qdev_get_gpio_in_named(DEVICE(&s->adc), "tim2-trgo", 0));
 
     object_initialize_child(OBJECT(s), "armv7m", &s->armv7m, TYPE_ARMV7M);
     arm = DEVICE(&s->armv7m);
@@ -707,6 +721,14 @@ static void c1_instance_init(Object *obj)
     object_property_add_uint32_ptr(obj, "spi-frame", &s->spi.frame,
                                    OBJ_PROP_FLAG_READWRITE);
     object_initialize_child(obj, "adc345", &s->adc, TYPE_STM32G4_ADC);
+    s->adc.adc3.code = 2048;
+    s->adc.adc3.first = 4095;
+    object_property_add_uint32_ptr(obj, "adc3-code", &s->adc.adc3.code,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc3-first", &s->adc.adc3.first,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc3-fault", &s->adc.shunt_fault,
+                                   OBJ_PROP_FLAG_READWRITE);
     s->adc.adc4.code = 719;
     s->adc.adc4.first = 4095;
     object_property_add_uint32_ptr(obj, "adc4-code", &s->adc.adc4.code,
@@ -749,7 +771,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC4/5, TIM2, SPI1)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC3/4/5, TIM2, SPI1)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

@@ -8,6 +8,7 @@
 
 #include "hw/core/clock.h"
 #include "hw/core/sysbus.h"
+#include "qemu/timer.h"
 
 #define TYPE_STM32G4_ADC "stm32g4-adc"
 OBJECT_DECLARE_SIMPLE_TYPE(STM32G4ADC, STM32G4_ADC)
@@ -26,6 +27,35 @@ enum {
     ADC_READY_LATE,
 };
 
+/* Independent of the existing software-triggered ADC4/5 fault selectors. */
+enum {
+    G4_SHUNT_NORMAL,
+    G4_SHUNT_MODE,
+    G4_SHUNT_PULL,
+    G4_SHUNT_BUSY,
+    G4_SHUNT_CLOCK,
+    G4_SHUNT_STALE,
+    G4_SHUNT_REG,
+    G4_SHUNT_CAL,
+    G4_SHUNT_READY,
+    G4_SHUNT_CONFIG,
+    G4_SHUNT_ARM,
+    G4_SHUNT_UNSOLICITED,
+    G4_SHUNT_DROP_FIRST,
+    G4_SHUNT_DROP_SECOND,
+    G4_SHUNT_LATE,
+    G4_SHUNT_DUPLICATE,
+    G4_SHUNT_EARLY,
+    G4_SHUNT_OVERRUN,
+    G4_SHUNT_EOC,
+    G4_SHUNT_CLEAR,
+    G4_SHUNT_DISARM,
+    G4_SHUNT_STOP,
+    G4_SHUNT_NFAULT,
+    G4_SHUNT_GATE,
+    G4_SHUNT_OLD_DATA,
+};
+
 typedef struct STM32G4Converter {
     unsigned number;
     unsigned channel;
@@ -36,6 +66,7 @@ typedef struct STM32G4Converter {
     struct {
         uint32_t cr;
         uint32_t isr;
+        uint32_t cfgr;
         uint32_t smpr;
         uint32_t sqr;
         uint32_t dr;
@@ -50,13 +81,18 @@ typedef struct STM32G4Converter {
     } r;
 } STM32G4Converter;
 
-/* ADC4 and ADC5 have independent registers and share the ADC345 clock. */
+/* Independent converter state behind one clock gate and common CCR. */
 struct STM32G4ADC {
     SysBusDevice parent_obj;
     MemoryRegion io;
     Clock *hclk;
     bool clocked;
     uint32_t ccr;
+    uint32_t shunt_fault;
+    bool seen_trgo;
+    QEMUTimer edge;
+    QEMUTimer event;
+    STM32G4Converter adc3;
     STM32G4Converter adc4;
     STM32G4Converter adc5;
 };

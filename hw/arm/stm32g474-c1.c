@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  *
  * Implements the reset clock, flash boot mapping, SRAM1, GPIOA/B/C,
- * PWR, clock gates, ADC3/4/5, TIM2 and SPI1. Unsupported accesses fault.
+ * PWR, clock gates, ADC1-5, TIM2 and SPI1. Unsupported accesses fault.
  * Keep observations external to the guest (qtest, trace or debugger).
  */
 
@@ -52,6 +52,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(C1Machine, C1_MACHINE)
 #define RCC_BDCR 0x90
 #define BDCR_LSCOEN BIT(24)
 #define BDCR_LSE_MASK 0x7u
+#define ADC12EN BIT(13)
 #define ADC345EN BIT(14)
 #define GPIO_MODER 0x00
 #define GPIO_PUPDR 0x0c
@@ -292,8 +293,11 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
         power_observe(&s->power);
         return MEMTX_OK;
     }
-    if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN))) {
+    if (offset != RCC_AHB2ENR || (value & ~(0x7u | ADC345EN | ADC12EN))) {
         return MEMTX_ERROR;
+    }
+    if (s->adc.triplet_fault == G4_TRIO_GATE) {
+        value &= ~ADC12EN;
     }
     if (s->adc.adc5.fault == ADC_CLOCK_MISSING) {
         value &= ~ADC345EN;
@@ -304,6 +308,8 @@ static MemTxResult rcc_write(void *opaque, hwaddr offset, uint64_t value,
     s->ahb2enr = value;
     qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->adc), 0),
                  (value & ADC345EN) != 0);
+    qemu_set_irq(qdev_get_gpio_in(DEVICE(&s->adc), 1),
+                 (value & ADC12EN) != 0);
     return MEMTX_OK;
 }
 
@@ -662,6 +668,8 @@ static void c1_init(MachineState *machine)
     port_init(s, &s->a, "c1.gpioa", 0);
     port_init(s, &s->b, "c1.gpiob", 1);
     port_init(s, &s->c, "c1.gpioc", 2);
+    s->tim2.drop_psc = s->adc.triplet_fault == G4_TRIO_PSC;
+    s->tim2.skip_reload = s->adc.triplet_fault == G4_TRIO_RELOAD;
     qdev_connect_clock_in(DEVICE(&s->tim2), "timclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->tim2), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(&s->tim2), 0, 0x40000000);
@@ -672,7 +680,7 @@ static void c1_init(MachineState *machine)
     s->cs = qdev_get_gpio_in_named(DEVICE(&s->rotor), SSI_GPIO_CS, 0);
     qdev_connect_clock_in(DEVICE(&s->adc), "hclk", hclk);
     sysbus_realize(SYS_BUS_DEVICE(&s->adc), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000400);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->adc), 0, 0x50000000);
     qdev_connect_gpio_out_named(DEVICE(&s->tim2), "trgo", 0,
         qdev_get_gpio_in_named(DEVICE(&s->adc), "tim2-trgo", 0));
 
@@ -721,7 +729,21 @@ static void c1_instance_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "spi-frame", &s->spi.frame,
                                    OBJ_PROP_FLAG_READWRITE);
-    object_initialize_child(obj, "adc345", &s->adc, TYPE_STM32G4_ADC);
+    object_initialize_child(obj, "adc", &s->adc, TYPE_STM32G4_ADC);
+    object_property_add_uint32_ptr(obj, "triplet-fault", &s->adc.triplet_fault,
+                                   OBJ_PROP_FLAG_READWRITE);
+    s->adc.adc1.first = 3071;
+    s->adc.adc1.code = 1023;
+    s->adc.adc2.first = 511;
+    s->adc.adc2.code = 3072;
+    object_property_add_uint32_ptr(obj, "adc1-code", &s->adc.adc1.code,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc1-first", &s->adc.adc1.first,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc2-code", &s->adc.adc2.code,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc2-first", &s->adc.adc2.first,
+                                   OBJ_PROP_FLAG_READWRITE);
     s->adc.adc3.code = 2048;
     s->adc.adc3.first = 4095;
     object_property_add_uint32_ptr(obj, "adc3-code", &s->adc.adc3.code,
@@ -774,7 +796,7 @@ static void c1_class_init(ObjectClass *oc, const void *data)
         ARM_CPU_TYPE_NAME("cortex-m4"), NULL
     };
 
-    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC3/4/5, TIM2, SPI1)";
+    mc->desc = "C1 (STM32G474CE, reset, GPIO, ADC1-5, TIM2, SPI1)";
     mc->init = c1_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m4");
     mc->valid_cpu_types = cpus;

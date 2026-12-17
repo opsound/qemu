@@ -69,7 +69,24 @@ enum {
     G4_IRQ_CLEAR,
 };
 
+enum {
+    G4_TRIO_NORMAL,
+    G4_TRIO_PSC,
+    G4_TRIO_RELOAD,
+    G4_TRIO_GATE,
+    G4_TRIO_CCR,
+    G4_TRIO_FIRST,
+    G4_TRIO_SECOND,
+    G4_TRIO_LATE,
+    G4_TRIO_OVERRUN,
+    G4_TRIO_OLD,
+    G4_TRIO_SWAP,
+    G4_TRIO_EARLY,
+};
+
 typedef struct STM32G4Converter {
+    STM32G4ADC *group;
+    QEMUTimer event;
     unsigned number;
     unsigned channel;
     uint32_t code;
@@ -94,13 +111,16 @@ typedef struct STM32G4Converter {
     } r;
 } STM32G4Converter;
 
-/* Independent converter state behind one clock gate and common CCR. */
+/* Independent converter state with separate ADC12 and ADC345 clocks. */
 struct STM32G4ADC {
     SysBusDevice parent_obj;
     MemoryRegion io;
     Clock *hclk;
     bool clocked;
     uint32_t ccr;
+    bool clocked12;
+    uint32_t ccr12;
+    uint32_t triplet_fault;
     uint32_t shunt_fault;
     uint32_t irq_fault;
     uint32_t ier;
@@ -109,7 +129,8 @@ struct STM32G4ADC {
     QEMUTimer inject;
     bool seen_trgo;
     QEMUTimer edge;
-    QEMUTimer event;
+    STM32G4Converter adc1;
+    STM32G4Converter adc2;
     STM32G4Converter adc3;
     STM32G4Converter adc4;
     STM32G4Converter adc5;

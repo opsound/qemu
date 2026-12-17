@@ -1,6 +1,6 @@
 /*
  * STM32G4 32-bit general-purpose timer, RM0440 rev 9 section 30.5.
- * Internal clock, no prescaling, edge-aligned upcount, one pulse.
+ * Internal clock, buffered prescaler, edge-aligned upcount, one pulse.
  * No output, DMA, interrupt or software update can be enabled here.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -44,6 +44,10 @@ static void tim_update(void *opaque)
     STM32G4Tim *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    /* PSC is buffered even with ARPE clear. Only a natural update here. */
+    if (!s->skip_reload) {
+        s->r.active_psc = s->r.psc;
+    }
     /* All four reset compare values match CNT = 0 on wrap. */
     s->r.sr |= UIF | CCIF;
     if (s->fault != G4_TIM_CEN_STUCK) {
@@ -56,14 +60,15 @@ static void tim_update(void *opaque)
     }
     if (s->fault == G4_TIM_REPEAT && !s->r.repeated) {
         s->r.repeated = true;
-        s->r.due += tim_delay(s, (uint64_t)s->r.arr + 1);
+        s->r.due += tim_delay(s, ((uint64_t)s->r.arr + 1) *
+                              (1 + s->r.active_psc));
         timer_mod(&s->overflow, s->r.due);
     }
 }
 
 static void tim_start(STM32G4Tim *s, int64_t now)
 {
-    uint64_t ticks = (uint64_t)s->r.arr + 1;
+    uint64_t ticks = ((uint64_t)s->r.arr + 1) * (1 + s->r.active_psc);
 
     if (s->fault == G4_TIM_EARLY) {
         ticks /= 2;
@@ -73,7 +78,7 @@ static void tim_start(STM32G4Tim *s, int64_t now)
     s->r.start = now;
     s->r.due = now + tim_delay(s, ticks);
     s->r.repeated = false;
-    trace_stm32g4_tim_start(now, s->r.arr, s->r.due);
+    trace_stm32g4_tim_start(now, s->r.arr, s->r.active_psc, s->r.due);
     if (s->fault != G4_TIM_STALLED) {
         timer_mod(&s->overflow, s->r.due);
     }
@@ -86,7 +91,8 @@ static uint32_t tim_count(STM32G4Tim *s, int64_t now)
     if (!(s->r.cr1 & CEN)) {
         return 0;
     }
-    ticks = clock_ns_to_ticks(s->timclk, now - s->r.start);
+    ticks = clock_ns_to_ticks(s->timclk, now - s->r.start) /
+            (1 + s->r.active_psc);
     if (s->fault == G4_TIM_STALLED) {
         return MIN(ticks, ((uint64_t)s->r.arr + 1) / 2);
     }
@@ -114,8 +120,10 @@ static MemTxResult tim_read(void *opaque, hwaddr offset, uint64_t *data,
     case SMCR:
     case CCMR1:
     case CCMR2:
-    case PSC:
         *data = 0;
+        break;
+    case PSC:
+        *data = s->r.psc;
         break;
     case DIER:
         *data = s->fault == G4_TIM_DIRTY_DIER;
@@ -145,7 +153,8 @@ static MemTxResult tim_write(void *opaque, hwaddr offset, uint64_t data,
     STM32G4Tim *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (size != 4 || !s->r.clocked || now < s->r.available ||
+    if (size != (offset == PSC ? 2 : 4) ||
+        !s->r.clocked || now < s->r.available ||
         (s->r.cr1 & CEN)) {
         return MEMTX_ERROR;
     }
@@ -170,6 +179,11 @@ static MemTxResult tim_write(void *opaque, hwaddr offset, uint64_t data,
             return MEMTX_ERROR;
         }
         s->r.arr = s->fault == G4_TIM_BAD_ARR ? data ^ 1 : data;
+        break;
+    case PSC:
+        if (!s->drop_psc) {
+            s->r.psc = data;
+        }
         break;
     case SR:
         if (s->fault != G4_TIM_CLEAR_LOST) {

@@ -22,8 +22,7 @@
 #define SMPR1   0x14
 #define SQR1    0x30
 #define DR      0x40
-#define ADC4    0x100
-#define ADC5    0x200
+#define ADC345  0x400
 #define CCR     0x308
 
 #define JQDIS      BIT(31)
@@ -42,7 +41,7 @@
 #define EOS     BIT(3)
 #define OVR     BIT(4)
 
-static bool adc3_armed(STM32G4Converter *s)
+static bool adc_armed(STM32G4Converter *s)
 {
     return s->r.cfgr == TIM2_RISE && (s->r.cr & (START | STOP)) == START;
 }
@@ -112,7 +111,7 @@ static void adc_update(STM32G4Converter *s, int64_t now)
         }
         s->r.ready = 0;
     }
-    if (s->number == 3 || !(s->r.cr & START)) {
+    if (s->number <= 3 || !(s->r.cr & START)) {
         return;
     }
     if (now >= s->r.sample) {
@@ -127,15 +126,47 @@ static void adc_update(STM32G4Converter *s, int64_t now)
 /* Common addresses remain outside the individual converter blocks. */
 static STM32G4Converter *adc_select(STM32G4ADC *group, hwaddr *offset)
 {
-    if (*offset < ADC4) {
-        return &group->adc3;
+    STM32G4Converter *blocks[] = {
+        &group->adc1, &group->adc2, NULL, NULL,
+        &group->adc3, &group->adc4, &group->adc5, NULL,
+    };
+    unsigned block = *offset >> 8;
+
+    *offset &= 0xff;
+    return blocks[block];
+}
+
+static void adc_event(STM32G4Converter *s, const char *name,
+                      int64_t now, uint32_t value)
+{
+    if (s->number == 3) {
+        trace_stm32g4_adc3_event(name, now, s->r.count, value);
+    } else {
+        trace_stm32g4_adc12_event(name, now, s->number, s->channel,
+                                  s->r.count, value);
     }
-    if (*offset < ADC5) {
-        *offset -= ADC4;
-        return &group->adc4;
+}
+
+static uint32_t adc_data(STM32G4Converter *s, int64_t now)
+{
+    STM32G4ADC *group = s->group;
+    STM32G4Converter *src = s;
+    unsigned seq = s->r.count;
+    uint32_t value;
+
+    if (seq == 2 && s->number <= 2 && group->triplet_fault == G4_TRIO_SWAP) {
+        src = s->number == 1 ? &group->adc2 : &group->adc1;
     }
-    *offset -= ADC5;
-    return &group->adc5;
+    value = src->r.dr;
+    if (seq == 2 &&
+        ((s->number == 3 && group->shunt_fault == G4_SHUNT_OLD_DATA) ||
+         (s->number == 1 && group->triplet_fault == G4_TRIO_OLD))) {
+        seq = 1;
+        value = s->first;
+    }
+    trace_stm32g4_shunt_source(now, s->number, src->number, src->channel, seq);
+    adc_event(s, "read", now, value);
+    return value;
 }
 
 static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
@@ -145,10 +176,14 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
     STM32G4Converter *s;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!group->clocked) {
+    if (!(offset < ADC345 ? group->clocked12 : group->clocked)) {
         return MEMTX_ERROR;
     }
     if (offset == CCR) {
+        *value = group->ccr12;
+        return MEMTX_OK;
+    }
+    if (offset == ADC345 + CCR) {
         *value = group->ccr;
         if (group->seen_trgo && group->shunt_fault == G4_SHUNT_CLOCK) {
             *value = 1 << 16;
@@ -156,6 +191,9 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
         return MEMTX_OK;
     }
     s = adc_select(group, &offset);
+    if (!s) {
+        return MEMTX_ERROR;
+    }
     adc_update(s, now);
     switch (offset) {
     case ISR:
@@ -171,10 +209,13 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
     case IER:
     case CFGR2:
     case CFGR:
-        if (s->number != 3) {
+        if (s->number > 3) {
             return MEMTX_ERROR;
         }
-        *value = offset == CFGR ? s->r.cfgr : offset == IER ? group->ier : 0;
+        *value = offset == CFGR ? s->r.cfgr : 0;
+        if (offset == IER && s->number == 3) {
+            *value = group->ier;
+        }
         break;
     case SMPR1:
         *value = s->r.smpr;
@@ -183,13 +224,7 @@ static MemTxResult adc_read(void *opaque, hwaddr offset, uint64_t *value,
         *value = s->r.sqr;
         break;
     case DR:
-        *value = s->r.dr;
-        if (s->number == 3) {
-            if (group->shunt_fault == G4_SHUNT_OLD_DATA && s->r.count == 2) {
-                *value = s->first;
-            }
-            trace_stm32g4_adc3_event("read", now, s->r.count, *value);
-        }
+        *value = s->number <= 3 ? adc_data(s, now) : s->r.dr;
         if (s->fault != ADC_EOC_STUCK) {
             s->r.isr &= ~EOC;
         }
@@ -231,30 +266,33 @@ static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
 }
 
 /*
- * ADC3 is armed independently of TIM2 and remains armed after EOS
+ * ADC1-3 arm independently of TIM2 and remain armed after EOS
  * (RM0440 21.4.15). Sampling, completion and stop are virtual-clock
  * events so a CPU read never causes a hardware-triggered conversion.
  */
-static void adc3_event(void *opaque)
+static void adc_progress(void *opaque)
 {
-    STM32G4ADC *group = opaque;
-    STM32G4Converter *s = &group->adc3;
+    STM32G4Converter *s = opaque;
+    STM32G4ADC *group = s->group;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     if (s->r.cr & STOP) {
         s->r.cr &= ~(START | STOP);
-        trace_stm32g4_adc3_event("stopped", now, s->r.count, s->r.cr);
+        adc_event(s, "stopped", now, s->r.cr);
     } else if (s->r.sample) {
         s->r.sample = 0;
         s->r.isr |= EOSMP;
-        trace_stm32g4_adc3_event("sample", now, s->r.count, s->r.held);
-        timer_mod(&group->event, s->r.complete);
+        adc_event(s, "sample", now, s->r.held);
+        timer_mod(&s->event, s->r.complete);
     } else {
         adc_finish(s);
+        adc_event(s, "result", now, s->r.isr);
+        if (s->number != 3) {
+            return;
+        }
         if (group->shunt_fault == G4_SHUNT_DISARM) {
             s->r.cr &= ~START;
         }
-        trace_stm32g4_adc3_event("result", now, s->r.count, s->r.isr);
         if (group->irq_fault == G4_IRQ_DELAY && s->r.count == 2) {
             timer_mod(&group->inject, now + 40000);
         }
@@ -262,38 +300,52 @@ static void adc3_event(void *opaque)
     }
 }
 
-static void adc3_edge(void *opaque)
+static void adc_edge(void *opaque)
 {
-    STM32G4ADC *group = opaque;
-    STM32G4Converter *s = &group->adc3;
+    STM32G4Converter *s = opaque;
+    STM32G4ADC *group = s->group;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!group->clocked || !adc3_armed(s)) {
+    if (!(s->number == 3 ? group->clocked : group->clocked12) ||
+        !adc_armed(s)) {
         return;
     }
-    trace_stm32g4_adc3_event("edge", now, s->r.count, s->r.isr);
-    if (timer_pending(&group->event)) {
+    adc_event(s, "edge", now, s->r.isr);
+    if (timer_pending(&s->event)) {
         return;
     }
     adc_convert(s, group->hclk, now);
-    if (group->shunt_fault == G4_SHUNT_EARLY) {
+    if (s->number == 3 && group->shunt_fault == G4_SHUNT_EARLY) {
         s->r.complete = now + 40000;
         s->r.sample = s->r.complete - clock_ticks_to_ns(group->hclk, 25);
+    } else if (s->r.count == 2) {
+        if (s->number == 1 && group->triplet_fault == G4_TRIO_LATE) {
+            s->r.complete += 40000;
+        }
+        if (s->number == 2 && group->triplet_fault == G4_TRIO_EARLY) {
+            s->r.sample -= 1000;
+        }
     }
-    timer_mod(&group->event, s->r.sample);
+    timer_mod(&s->event, s->r.sample);
 }
 
-static void adc3_trgo(void *opaque, int pin, int level)
+static void adc_trgo(void *opaque, int pin, int level)
 {
     STM32G4ADC *group = opaque;
     STM32G4Converter *s = &group->adc3;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!level || !group->clocked) {
+    if (!level) {
         return;
     }
     group->seen_trgo = true;
-    if (!adc3_armed(s) ||
+    if (group->triplet_fault != G4_TRIO_FIRST || group->adc1.r.count) {
+        adc_edge(&group->adc1);
+    }
+    if (group->triplet_fault != G4_TRIO_SECOND || group->adc2.r.count != 1) {
+        adc_edge(&group->adc2);
+    }
+    if (!group->clocked || !adc_armed(s) ||
         (group->shunt_fault == G4_SHUNT_DROP_FIRST && !s->r.count) ||
         (group->shunt_fault == G4_SHUNT_DROP_SECOND && s->r.count == 1)) {
         return;
@@ -302,7 +354,7 @@ static void adc3_trgo(void *opaque, int pin, int level)
         timer_mod(&group->edge, now + 50000);
         return;
     }
-    adc3_edge(group);
+    adc_edge(s);
     if (s->r.count == 2) {
         if (group->irq_fault == G4_IRQ_STALE) {
             adc3_inject(group);
@@ -323,6 +375,7 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
                                int64_t now, uint32_t value)
 {
     Clock *hclk = group->hclk;
+    uint32_t ccr = s->number <= 2 ? group->ccr12 : group->ccr;
 
     switch (value) {
     case 0:
@@ -340,14 +393,14 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
         }
         s->r.cr = REG;
         s->r.regulator = now + 20000;
-        if (s->number == 3) {
-            trace_stm32g4_adc3_event("regulator", now, 0, s->r.cr);
+        if (s->number <= 3) {
+            adc_event(s, "regulator", now, s->r.cr);
         } else {
             trace_stm32g4_adc_regulator(s->number, now);
         }
         break;
     case REG | CAL:
-        if (s->r.cr != REG || !group->ccr) {
+        if (s->r.cr != REG || !ccr) {
             return MEMTX_ERROR;
         }
         if (now >= s->r.regulator) {
@@ -375,15 +428,16 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
             s->r.sqr != (s->channel << 6)) {
             return MEMTX_ERROR;
         }
-        if (s->number == 3) {
-            if (s->r.cfgr != TIM2_RISE || group->ccr != (2 << 16)) {
+        if (s->number <= 3) {
+            if (s->r.cfgr != TIM2_RISE || ccr != (2 << 16)) {
                 return MEMTX_ERROR;
             }
-            if (group->shunt_fault != G4_SHUNT_ARM) {
+            if (s->number != 3 || group->shunt_fault != G4_SHUNT_ARM) {
                 s->r.cr |= START;
-                trace_stm32g4_adc3_event("arm", now, s->r.count, s->r.cr);
+                adc_event(s, "arm", now, s->r.cr);
             }
-            if (group->shunt_fault == G4_SHUNT_UNSOLICITED) {
+            if (s->number == 3 &&
+                group->shunt_fault == G4_SHUNT_UNSOLICITED) {
                 timer_mod(&group->edge, now + 1000);
             }
             break;
@@ -394,14 +448,16 @@ static MemTxResult adc_control(STM32G4ADC *group, STM32G4Converter *s,
         break;
     case REG | STOP:
         /* Only the idle, externally armed stop path is modeled. */
-        if (s->number != 3 || !adc3_armed(s) || timer_pending(&group->event)) {
+        if (s->number > 3 || !adc_armed(s) || timer_pending(&s->event)) {
             return MEMTX_ERROR;
         }
         s->r.cr |= STOP;
-        timer_del(&group->edge);
-        trace_stm32g4_adc3_event("stop", now, s->r.count, s->r.cr);
-        if (group->shunt_fault != G4_SHUNT_STOP) {
-            timer_mod(&group->event, now + clock_ticks_to_ns(hclk, 16));
+        if (s->number == 3) {
+            timer_del(&group->edge);
+        }
+        adc_event(s, "stop", now, s->r.cr);
+        if (s->number != 3 || group->shunt_fault != G4_SHUNT_STOP) {
+            timer_mod(&s->event, now + clock_ticks_to_ns(hclk, 16));
         }
         break;
     default:
@@ -417,10 +473,20 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
     STM32G4Converter *s;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (!group->clocked) {
+    if (!(offset < ADC345 ? group->clocked12 : group->clocked)) {
         return MEMTX_ERROR;
     }
     if (offset == CCR) {
+        adc_update(&group->adc1, now);
+        adc_update(&group->adc2, now);
+        if (((group->adc1.r.cr | group->adc2.r.cr) & (CAL | ADEN)) ||
+            value != (2 << 16)) {
+            return MEMTX_ERROR;
+        }
+        group->ccr12 = group->triplet_fault == G4_TRIO_CCR ? 1 << 16 : value;
+        return MEMTX_OK;
+    }
+    if (offset == ADC345 + CCR) {
         adc_update(&group->adc3, now);
         adc_update(&group->adc4, now);
         adc_update(&group->adc5, now);
@@ -432,6 +498,9 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
         return MEMTX_OK;
     }
     s = adc_select(group, &offset);
+    if (!s) {
+        return MEMTX_ERROR;
+    }
     adc_update(s, now);
     switch (offset) {
     case ISR:
@@ -461,10 +530,10 @@ static MemTxResult adc_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     case CFGR:
-        if (s->number != 3 || (s->r.cr & START) || value != TIM2_RISE) {
+        if (s->number > 3 || (s->r.cr & START) || value != TIM2_RISE) {
             return MEMTX_ERROR;
         }
-        if (group->shunt_fault != G4_SHUNT_CONFIG) {
+        if (s->number != 3 || group->shunt_fault != G4_SHUNT_CONFIG) {
             s->r.cfgr = value;
         }
         break;
@@ -498,15 +567,20 @@ static const MemoryRegionOps adc_ops = {
 static void adc_reset(Object *obj, ResetType type)
 {
     STM32G4ADC *s = STM32G4_ADC(obj);
+    STM32G4Converter *external[] = { &s->adc1, &s->adc2, &s->adc3 };
 
     timer_del(&s->edge);
-    timer_del(&s->event);
     timer_del(&s->inject);
     s->ier = 0;
     s->seen_trgo = false;
-    memset(&s->adc3.r, 0, sizeof(s->adc3.r));
-    s->adc3.r.cfgr = JQDIS;
-    s->adc3.r.cr = DEEP;
+    for (unsigned i = 0; i < ARRAY_SIZE(external); i++) {
+        STM32G4Converter *adc = external[i];
+
+        timer_del(&adc->event);
+        memset(&adc->r, 0, sizeof(adc->r));
+        adc->r.cfgr = JQDIS;
+        adc->r.cr = DEEP;
+    }
     if (s->shunt_fault == G4_SHUNT_STALE) {
         s->adc3.r.isr = EOC;
     }
@@ -515,6 +589,8 @@ static void adc_reset(Object *obj, ResetType type)
     s->adc4.r.cr = s->adc5.r.cr = DEEP;
     s->ccr = 0;
     s->clocked = false;
+    s->ccr12 = 0;
+    s->clocked12 = false;
 }
 
 static void adc_reset_hold(Object *obj, ResetType type)
@@ -526,26 +602,37 @@ static void adc_gate(void *opaque, int pin, int level)
 {
     STM32G4ADC *s = opaque;
 
-    s->clocked = level != 0;
+    if (pin == 1) {
+        s->clocked12 = level != 0;
+    } else {
+        s->clocked = level != 0;
+    }
 }
 
 static void adc_init(Object *obj)
 {
     STM32G4ADC *s = STM32G4_ADC(obj);
+    STM32G4Converter *external[] = { &s->adc1, &s->adc2, &s->adc3 };
+    static const unsigned channels[] = { 4, 3, 1 };
 
-    s->adc3.number = 3;
-    s->adc3.channel = 1;
+    for (unsigned i = 0; i < ARRAY_SIZE(external); i++) {
+        STM32G4Converter *adc = external[i];
+
+        adc->group = s;
+        adc->number = i + 1;
+        adc->channel = channels[i];
+        timer_init_ns(&adc->event, QEMU_CLOCK_VIRTUAL, adc_progress, adc);
+    }
     s->adc4.number = 4;
     s->adc4.channel = 3;
     s->adc5.number = 5;
     s->adc5.channel = 2;
     s->hclk = qdev_init_clock_in(DEVICE(s), "hclk", NULL, NULL, 0);
-    qdev_init_gpio_in(DEVICE(s), adc_gate, 1);
-    timer_init_ns(&s->edge, QEMU_CLOCK_VIRTUAL, adc3_edge, s);
-    timer_init_ns(&s->event, QEMU_CLOCK_VIRTUAL, adc3_event, s);
+    qdev_init_gpio_in(DEVICE(s), adc_gate, 2);
+    timer_init_ns(&s->edge, QEMU_CLOCK_VIRTUAL, adc_edge, &s->adc3);
     timer_init_ns(&s->inject, QEMU_CLOCK_VIRTUAL, adc3_inject, s);
-    qdev_init_gpio_in_named(DEVICE(s), adc3_trgo, "tim2-trgo", 1);
-    memory_region_init_io(&s->io, obj, &adc_ops, s, TYPE_STM32G4_ADC, 0x380);
+    qdev_init_gpio_in_named(DEVICE(s), adc_trgo, "tim2-trgo", 1);
+    memory_region_init_io(&s->io, obj, &adc_ops, s, TYPE_STM32G4_ADC, 0x780);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->io);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
 }
@@ -563,6 +650,9 @@ static void adc_realize(DeviceState *dev, Error **errp)
 
     if (!clock_has_source(s->hclk) || s->shunt_fault >= ARRAY_SIZE(faults) ||
         s->irq_fault > G4_IRQ_CLEAR ||
+        s->triplet_fault > G4_TRIO_EARLY ||
+        s->adc1.first > 4095 || s->adc1.code > 4095 ||
+        s->adc2.first > 4095 || s->adc2.code > 4095 ||
         s->adc3.first > 4095 || s->adc3.code > 4095 ||
         s->adc4.first > 4095 || s->adc4.code > 4095 ||
         s->adc5.first > 4095 || s->adc5.code > 4095 ||
@@ -571,6 +661,9 @@ static void adc_realize(DeviceState *dev, Error **errp)
         s->adc5.fault > ADC_CLOCK_MISSING) {
         error_setg(errp, "Invalid STM32G4 ADC input, fault or clock");
         return;
+    }
+    if (s->triplet_fault == G4_TRIO_OVERRUN) {
+        s->adc2.fault = ADC_SECOND_OVERRUN;
     }
     s->adc3.fault = faults[s->shunt_fault];
 }

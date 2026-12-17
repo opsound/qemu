@@ -38,6 +38,8 @@ struct STM32G4Tim {
     QEMUTimer overflow;
     qemu_irq trgo;
     uint32_t fault;
+    bool drop_psc;
+    bool skip_reload;
     struct {
         int64_t available;
         int64_t start;
@@ -46,6 +48,8 @@ struct STM32G4Tim {
         uint32_t cr2;
         uint32_t sr;
         uint32_t arr;
+        uint16_t psc;
+        uint16_t active_psc;
         bool clocked;
         bool repeated;
     } r;

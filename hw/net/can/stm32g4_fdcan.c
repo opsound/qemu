@@ -249,7 +249,7 @@ static void fdcan_realize(DeviceState *dev, Error **errp)
     STM32G4FDCAN *s = STM32G4_FDCAN(dev);
 
     if (!clock_has_source(s->pclk) || clock_get_hz(s->pclk) != 16000000 ||
-        s->fault > G4_FDCAN_CORRUPT || s->id > 0x7ff ||
+        s->fault > G4_FDCAN_PRECLOCKED || s->id > 0x7ff ||
         (s->dlc != 3 && s->dlc != 10) ||
         (s->dlc == 3 && ((s->data[0] >> 24) || s->data[1] ||
                          s->data[2] || s->data[3]))) {

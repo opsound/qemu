@@ -236,6 +236,16 @@ static MemTxResult rcc_read(void *opaque, hwaddr offset, uint64_t *data,
 
     switch (offset) {
     case RCC_CFGR:
+        /* Keep FDCAN2 and TIM2 clock challenges independent. */
+        if (s->fdcan2.r.connected || (s->power.apb & FDCANEN)) {
+            if (s->fdcan2.fault == G4_FDCAN_PRECLOCKED &&
+                !(s->power.apb & FDCANEN)) {
+                s->power.apb |= FDCANEN;
+                power_observe(&s->power);
+            }
+            *data = s->fdcan2.fault == G4_FDCAN_DIVIDED ? 0x405 : 5;
+            break;
+        }
         /* HSI16, undivided. Inject a prior owner at timer handoff. */
         if (s->tim2.fault == G4_TIM_PRECLOCKED && !(s->power.apb & TIM2EN)) {
             tim2_gate(s, true);

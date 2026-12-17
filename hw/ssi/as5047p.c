@@ -54,6 +54,8 @@ static int as5047p_cs(SSIPeripheral *dev, bool high)
         s->r.sample = now;
         s->r.reply = as5047p_sample(s);
         if (s->timed) {
+            trace_as5047p_latch(now, s->r.count, s->r.cmd, s->r.source,
+                                s->r.sample, s->r.reply);
             trace_stm32g4_spi_latch(now, s->r.count, s->r.cmd,
                                     s->r.source, s->r.sample, s->r.reply);
         }
@@ -78,6 +80,8 @@ static uint32_t as5047p_transfer(SSIPeripheral *dev, uint32_t tx)
         return s->replace_word;
     }
     if (s->timed) {
+        trace_as5047p_shift(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                            s->r.count, s->r.source, s->r.sample, s->r.reply);
         trace_stm32g4_spi_shift(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
                                 s->r.count, s->r.source, s->r.sample,
                                 s->r.reply);

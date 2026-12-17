@@ -17,6 +17,9 @@
 #include "hw/core/boards.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
+#include "hw/ssi/as5047p.h"
+#include "hw/ssi/stm32f405_spi.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "system/system.h"
@@ -27,10 +30,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(XDriveMini, XDRIVE_MINI)
 
 #define HSI_HZ 16000000
 #define RCC_AHB1ENR 0x30
+#define RCC_APB1RSTR 0x20
 #define RCC_APB1ENR 0x40
 #define RCC_APB2ENR 0x44
 #define CCMDATARAMEN BIT(20)
 #define USART2EN BIT(17)
+#define SPI3EN BIT(15)
 #define ADC1EN BIT(8)
 #define ADC_ADON BIT(0)
 #define ADC_SWSTART BIT(30)
@@ -50,7 +55,7 @@ typedef struct MiniPort {
     MemoryRegion io;
     XDriveMini *board;
     unsigned index;
-    uint32_t mode, type, latch;
+    uint32_t mode, type, latch, speed, afrh;
 } MiniPort;
 
 struct XDriveMini {
@@ -59,6 +64,12 @@ struct XDriveMini {
     MemoryRegion flash, boot, sram, ccm, rcc;
     MiniPort ports[3];
     MiniAdc adc;
+    STM32F405SPI spi;
+    AS5047PState rotor;
+    qemu_irq cs;
+    QEMUTimer edge;
+    uint32_t cs_ns;
+    bool high;
     uint32_t ahb, apb;
     uint16_t stuck;
     bool experiment;
@@ -96,6 +107,37 @@ static uint32_t mini_pads(MiniPort *p, bool trace)
     return pad;
 }
 
+static void mini_edge(void *opaque)
+{
+    XDriveMini *s = opaque;
+
+    s->spi.selected = !s->high;
+    trace_stm32f405_mini_cs(mini_time(), s->high);
+    qemu_set_irq(s->cs, s->high);
+}
+
+static void mini_route(XDriveMini *s)
+{
+    MiniPort *a = &s->ports[0];
+    MiniPort *c = &s->ports[2];
+    bool high = (a->mode >> 30) != 1 || (a->latch & BIT(15));
+
+    /* Connect PC10..12 only as AF6, with the driver deselected. */
+    s->spi.connected = (c->afrh & 0xfff00) == 0x66600 &&
+                       (c->mode & 0xff00000) == 0x6a00000 &&
+                       (mini_pads(c, false) & BIT(13)) &&
+                       !(mini_pads(&s->ports[1], false) & BIT(12));
+    if (s->high != high) {
+        s->high = high;
+        /* Explicit propagation assumption, independent of PA15 readback. */
+        if (s->cs_ns) {
+            timer_mod(&s->edge, mini_time() + s->cs_ns);
+        } else {
+            mini_edge(s);
+        }
+    }
+}
+
 static uint64_t mini_gpio_read(void *opaque, hwaddr addr, unsigned size)
 {
     MiniPort *p = opaque;
@@ -106,6 +148,10 @@ static uint64_t mini_gpio_read(void *opaque, hwaddr addr, unsigned size)
             return p->mode;
         case 0x04:
             return p->type;
+        case 0x08:
+            return p->speed;
+        case 0x24:
+            return p->afrh;
         case 0x10:
             return mini_pads(p, false);
         case 0x14:
@@ -130,6 +176,12 @@ static void mini_gpio_write(void *opaque, hwaddr addr, uint64_t value,
         case 0x04:
             p->type = value & 0xffff;
             break;
+        case 0x08:
+            p->speed = value;
+            break;
+        case 0x24:
+            p->afrh = value;
+            break;
         case 0x14:
             p->latch = value & 0xffff;
             break;
@@ -141,6 +193,7 @@ static void mini_gpio_write(void *opaque, hwaddr addr, uint64_t value,
             goto invalid;
         }
         mini_pads(p, true);
+        mini_route(p->board);
         return;
     }
 invalid:
@@ -283,6 +336,12 @@ static uint64_t mini_rcc_read(void *opaque, hwaddr addr, unsigned size)
     XDriveMini *s = opaque;
 
     switch (addr) {
+    case 0x00: /* HSI on and ready, reset trim, fixture HSICAL = 0 */
+        return 0x83;
+    case 0x08: /* CFGR: HSI, no prescalers */
+        return 0;
+    case RCC_APB1RSTR:
+        return s->spi.reset ? SPI3EN : 0;
     case RCC_AHB1ENR:
         return s->ahb;
     case RCC_APB1ENR:
@@ -308,6 +367,16 @@ static void mini_rcc_write(void *opaque, hwaddr addr, uint64_t value,
         s->adc.enabled = value != 0;
         trace_stm32f405_mini_adc(mini_time(), "clock", 0, value);
         return;
+    } else if (addr == RCC_APB1RSTR && (value == SPI3EN || !value)) {
+        s->spi.reset = value != 0;
+        if (s->spi.reset) {
+            stm32f405_spi_reset(&s->spi);
+        }
+        return;
+    } else if (addr == RCC_APB1ENR && !s->experiment &&
+               (value == SPI3EN || !value)) {
+        s->apb = value;
+        s->spi.clocked = value != 0;
     } else if (addr == RCC_APB1ENR && s->uart &&
                (value == 0 || value == USART2EN)) {
         s->apb = value;
@@ -346,6 +415,11 @@ static void mini_reset(void *opaque)
     s->adc.channel = s->adc.data = s->adc.sample = 0;
     s->adc.ready = 0;
     s->adc.enabled = s->adc.busy = false;
+    timer_del(&s->edge);
+    s->high = true;
+    s->spi.clocked = s->spi.reset = false;
+    s->spi.connected = s->spi.selected = false;
+    stm32f405_spi_reset(&s->spi);
     if (s->uart) {
         memory_region_set_enabled(s->uart, false);
     }
@@ -356,6 +430,8 @@ static void mini_reset(void *opaque)
         p->mode = mode[i];
         p->type = 0;
         p->latch = 0;
+        p->afrh = 0;
+        p->speed = 0;
         mini_pads(p, true);
     }
 }
@@ -422,6 +498,13 @@ static void mini_init(MachineState *machine)
     object_property_set_link(OBJECT(arm), "memory", OBJECT(mem), &error_abort);
     sysbus_realize(SYS_BUS_DEVICE(arm), &error_fatal);
 
+    timer_init_ns(&s->edge, QEMU_CLOCK_VIRTUAL, mini_edge, s);
+    sysbus_realize(SYS_BUS_DEVICE(&s->spi), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(&s->spi), 0, 0x40003c00);
+    s->rotor.timed = true;
+    qdev_realize(DEVICE(&s->rotor), BUS(s->spi.bus), &error_fatal);
+    s->cs = qdev_get_gpio_in_named(DEVICE(&s->rotor), SSI_GPIO_CS, 0);
+
     if (s->experiment) {
         DeviceState *dev = qdev_new(TYPE_STM32F2XX_USART);
         SysBusDevice *bus = SYS_BUS_DEVICE(dev);
@@ -462,6 +545,29 @@ static void mini_instance_init(Object *obj)
     object_property_add_uint16_ptr(obj, "temp-code", &s->adc.temp,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint16_ptr(obj, "adc-missing", &s->adc.missing,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_initialize_child(obj, "spi3", &s->spi, TYPE_STM32F405_SPI);
+    object_initialize_child(obj, "rotor", &s->rotor, TYPE_AS5047P);
+    s->rotor.angle = 0x1234;
+    s->rotor.diag = 0x180;
+    s->rotor.diag2 = 0x181;
+    object_property_add_uint32_ptr(obj, "rotor-angle", &s->rotor.angle,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-diag", &s->rotor.diag,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-diag2", &s->rotor.diag2,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-stale", &s->rotor.stale,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-frame", &s->rotor.replace_frame,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-rx", &s->rotor.replace_word,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "rotor-cs-ns", &s->cs_ns,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "spi-missing", &s->spi.missing,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "spi-busy", &s->spi.busy,
                                    OBJ_PROP_FLAG_READWRITE);
 }
 

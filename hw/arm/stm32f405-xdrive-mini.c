@@ -28,8 +28,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(XDriveMini, XDRIVE_MINI)
 #define HSI_HZ 16000000
 #define RCC_AHB1ENR 0x30
 #define RCC_APB1ENR 0x40
+#define RCC_APB2ENR 0x44
 #define CCMDATARAMEN BIT(20)
 #define USART2EN BIT(17)
+#define ADC1EN BIT(8)
+#define ADC_ADON BIT(0)
+#define ADC_SWSTART BIT(30)
+#define ADC_EOC BIT(1)
+#define ADC_STRT BIT(4)
+
+typedef struct MiniAdc {
+    MemoryRegion io;
+    QEMUTimer timer;
+    uint16_t bus, temp, missing;
+    uint32_t sr, smpr1, smpr2, channel, data, sample;
+    int64_t ready;
+    bool enabled, busy;
+} MiniAdc;
 
 typedef struct MiniPort {
     MemoryRegion io;
@@ -43,6 +58,7 @@ struct XDriveMini {
     ARMv7MState arm;
     MemoryRegion flash, boot, sram, ccm, rcc;
     MiniPort ports[3];
+    MiniAdc adc;
     uint32_t ahb, apb;
     uint16_t stuck;
     bool experiment;
@@ -132,6 +148,136 @@ invalid:
                   HWADDR_PRIx "\n", p->index, addr);
 }
 
+/*
+ * RM0090 13.3/13.5: independent ADC1, software start, one regular
+ * conversion at a time. HSI / 2 gives 8 MHz. At the longest sample
+ * setting, a 12-bit conversion takes (480 + 12) * 125 ns.
+ * Inputs are static 12-bit fixtures. No analog settling or noise model.
+ */
+static void mini_adc_eoc(void *opaque)
+{
+    MiniAdc *a = opaque;
+
+    a->data = a->sample;
+    a->sr |= ADC_EOC;
+    a->busy = false;
+    trace_stm32f405_mini_adc(mini_time(), "eoc", a->channel, a->data);
+}
+
+static bool mini_adc_start(XDriveMini *s)
+{
+    MiniAdc *a = &s->adc;
+    int64_t now = mini_time();
+    bool bus = a->channel == 6;
+    unsigned port = bus ? 0 : 2;
+    unsigned pin = bus ? 6 : 5;
+    uint32_t smpr = bus ? a->smpr2 >> 18 : a->smpr1 >> 15;
+
+    if (!a->ready || now < a->ready || a->busy || (a->sr & ADC_EOC) ||
+        (!bus && a->channel != 15) || (smpr & 7) != 7 ||
+        ((s->ports[port].mode >> (2 * pin)) & 3) != 3) {
+        return false;
+    }
+    a->sample = bus ? a->bus : a->temp;
+    if (a->sample > 4095) {
+        return false;
+    }
+    a->sr |= ADC_STRT;
+    a->busy = true;
+    trace_stm32f405_mini_adc(now, "start", a->channel, a->sample);
+    if (a->missing == a->channel) {
+        trace_stm32f405_mini_adc(now, "missing", a->channel, 0);
+    } else {
+        timer_mod(&a->timer, now + 61500);
+    }
+    return true;
+}
+
+static uint64_t mini_adc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    XDriveMini *s = opaque;
+    MiniAdc *a = &s->adc;
+
+    if (a->enabled) {
+        switch (addr) {
+        case 0x00:
+            return a->sr;
+        case 0x08:
+            return a->ready ? ADC_ADON : 0;
+        case 0x0c:
+            return a->smpr1;
+        case 0x10:
+            return a->smpr2;
+        case 0x34:
+            return a->channel;
+        case 0x4c:
+            a->sr &= ~ADC_EOC;
+            return a->data;
+        }
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "MINI ADC1 invalid read +0x%"
+                  HWADDR_PRIx "\n", addr);
+    return 0;
+}
+
+static void mini_adc_write(void *opaque, hwaddr addr, uint64_t value,
+                           unsigned size)
+{
+    XDriveMini *s = opaque;
+    MiniAdc *a = &s->adc;
+
+    if (!a->enabled) {
+        goto invalid;
+    }
+    if (addr == 0x00) {
+        a->sr &= value;
+        return;
+    }
+    if (addr == 0x08) {
+        if (!value) {
+            timer_del(&a->timer);
+            a->ready = 0;
+            a->busy = false;
+            trace_stm32f405_mini_adc(mini_time(), "off", 0, 0);
+            return;
+        }
+        if (value == ADC_ADON && !a->ready) {
+            /* DS8626 Table 67 maximum tSTAB. */
+            a->ready = mini_time() + 3000;
+            trace_stm32f405_mini_adc(mini_time(), "on", 0, 0);
+            return;
+        }
+        if (value == (ADC_ADON | ADC_SWSTART) && mini_adc_start(s)) {
+            return;
+        }
+        goto invalid;
+    }
+    /* Reject sequencer edits during conversion (ES0182 2.5.1). */
+    if (a->busy) {
+        goto invalid;
+    }
+    if (addr == 0x0c && value == (7 << 15)) {
+        a->smpr1 = value;
+    } else if (addr == 0x10 && value == (7 << 18)) {
+        a->smpr2 = value;
+    } else if (addr == 0x34 && (value == 6 || value == 15)) {
+        a->channel = value;
+    } else {
+        goto invalid;
+    }
+    return;
+invalid:
+    qemu_log_mask(LOG_GUEST_ERROR, "MINI ADC1 invalid write +0x%"
+                  HWADDR_PRIx " = 0x%" PRIx64 "\n", addr, value);
+}
+
+static const MemoryRegionOps mini_adc_ops = {
+    .read = mini_adc_read,
+    .write = mini_adc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static uint64_t mini_rcc_read(void *opaque, hwaddr addr, unsigned size)
 {
     XDriveMini *s = opaque;
@@ -141,6 +287,8 @@ static uint64_t mini_rcc_read(void *opaque, hwaddr addr, unsigned size)
         return s->ahb;
     case RCC_APB1ENR:
         return s->apb;
+    case RCC_APB2ENR:
+        return s->adc.enabled ? ADC1EN : 0;
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "MINI RCC invalid read +0x%"
                       HWADDR_PRIx "\n", addr);
@@ -155,6 +303,11 @@ static void mini_rcc_write(void *opaque, hwaddr addr, uint64_t value,
 
     if (addr == RCC_AHB1ENR && (value & ~7ULL) == CCMDATARAMEN) {
         s->ahb = value;
+    } else if (addr == RCC_APB2ENR && (value == ADC1EN || !value) &&
+               !s->adc.ready) {
+        s->adc.enabled = value != 0;
+        trace_stm32f405_mini_adc(mini_time(), "clock", 0, value);
+        return;
     } else if (addr == RCC_APB1ENR && s->uart &&
                (value == 0 || value == USART2EN)) {
         s->apb = value;
@@ -188,6 +341,11 @@ static void mini_reset(void *opaque)
 
     s->ahb = CCMDATARAMEN;
     s->apb = 0;
+    timer_del(&s->adc.timer);
+    s->adc.sr = s->adc.smpr1 = s->adc.smpr2 = 0;
+    s->adc.channel = s->adc.data = s->adc.sample = 0;
+    s->adc.ready = 0;
+    s->adc.enabled = s->adc.busy = false;
     if (s->uart) {
         memory_region_set_enabled(s->uart, false);
     }
@@ -238,6 +396,10 @@ static void mini_init(MachineState *machine)
     memory_region_init_io(&s->rcc, OBJECT(s), &mini_rcc_ops, s, "mini.rcc",
                           0x400);
     memory_region_add_subregion(mem, 0x40023800, &s->rcc);
+    timer_init_ns(&s->adc.timer, QEMU_CLOCK_VIRTUAL, mini_adc_eoc, &s->adc);
+    memory_region_init_io(&s->adc.io, OBJECT(s), &mini_adc_ops, s, "mini.adc1",
+                          0x100);
+    memory_region_add_subregion(mem, 0x40012000, &s->adc.io);
     for (unsigned i = 0; i < ARRAY_SIZE(s->ports); i++) {
         MiniPort *p = &s->ports[i];
 
@@ -292,6 +454,14 @@ static void mini_instance_init(Object *obj)
     object_property_add_bool(obj, "experiment", mini_experiment,
                              mini_set_experiment);
     object_property_add_uint16_ptr(obj, "gpiob-stuck-high", &s->stuck,
+                                   OBJ_PROP_FLAG_READWRITE);
+    s->adc.bus = 1568;
+    s->adc.temp = 1016;
+    object_property_add_uint16_ptr(obj, "vbus-code", &s->adc.bus,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "temp-code", &s->adc.temp,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint16_ptr(obj, "adc-missing", &s->adc.missing,
                                    OBJ_PROP_FLAG_READWRITE);
 }
 

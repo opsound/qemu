@@ -110,4 +110,5 @@ stm32g4_c1_power(int64_t now, uint32_t apb, uint32_t cr3) "ns=%" PRId64 " apb=0x
 
 # stm32f405-xdrive-mini.c
 stm32f405_mini_rcc(int64_t now, const char *event, uint32_t ahb, uint32_t apb) "ns=%" PRId64 " event=%s ahb=0x%x apb=0x%x"
+stm32f405_mini_adc(int64_t now, const char *event, unsigned channel, unsigned code) "ns=%" PRId64 " event=%s channel=%u code=%u"
 stm32f405_mini_gpio(int64_t now, unsigned port, uint32_t mode, uint32_t type, uint32_t latch, uint32_t driven, uint32_t pad) "ns=%" PRId64 " port=%u mode=0x%x type=0x%x latch=0x%x driven=0x%x pad=0x%x"

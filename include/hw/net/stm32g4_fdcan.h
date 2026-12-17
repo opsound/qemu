@@ -43,7 +43,9 @@ struct STM32G4FDCAN {
         uint32_t rxgfc;
         uint32_t filter;
         uint32_t rxf0s;
+        uint32_t received_generation;
         uint32_t words[6];
+        unsigned nwords;
         unsigned copied;
     } r;
 };

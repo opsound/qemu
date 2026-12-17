@@ -31,11 +31,6 @@
 #define FIFO_DRAINED   0x00010100
 #define RF0L           BIT(25)
 
-static unsigned fdcan_words(const STM32G4FDCAN *s)
-{
-    return s->dlc == 3 ? 3 : 6;
-}
-
 static void fdcan_receive(STM32G4FDCAN *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -45,13 +40,15 @@ static void fdcan_receive(STM32G4FDCAN *s)
         return;
     }
 
-    /* Trace each original word before filtering or corrupting local RAM. */
+    /* The next boot's stimulus can change before this FIFO entry drains. */
+    s->r.received_generation = s->generation;
+    s->r.nwords = s->dlc == 3 ? 3 : 6;
     s->r.words[0] = s->id << 18;
     s->r.words[1] = BIT(21) | BIT(20) | (s->dlc << 16);
     memcpy(&s->r.words[2], s->data, sizeof(s->data));
     for (unsigned slot = 0; slot < count; slot++) {
-        for (unsigned i = 0; i < fdcan_words(s); i++) {
-            trace_stm32g4_fdcan_word(now, s->generation, slot, i,
+        for (unsigned i = 0; i < s->r.nwords; i++) {
+            trace_stm32g4_fdcan_word(now, s->r.received_generation, slot, i,
                                      s->r.words[i]);
         }
     }
@@ -129,12 +126,12 @@ static MemTxResult fdcan_write(void *opaque, hwaddr offset, uint64_t value,
     if (offset == RXF0A) {
         /* Strict test contract. Real hardware trusts the written index. */
         if (s->r.cccr != FD_BRS_MON || value || s->r.rxf0s != FIFO_ONE ||
-            s->r.copied != fdcan_words(s)) {
+            s->r.copied != s->r.nwords) {
             return MEMTX_ERROR;
         }
         s->r.rxf0s = FIFO_DRAINED;
         trace_stm32g4_fdcan_ack(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                                s->generation, 0);
+                                s->r.received_generation, 0);
         return MEMTX_OK;
     }
     if ((s->r.cccr & CONFIG) != CONFIG) {
@@ -169,7 +166,7 @@ static MemTxResult fdcan_ram_read(void *opaque, hwaddr offset, uint64_t *data,
         return MEMTX_OK;
     }
     if (s->r.cccr != FD_BRS_MON || s->r.rxf0s != FIFO_ONE ||
-        s->r.copied >= fdcan_words(s) ||
+        s->r.copied >= s->r.nwords ||
         offset != RX_FIFO0 + 4 * s->r.copied) {
         return MEMTX_ERROR;
     }

@@ -82,6 +82,11 @@ enum {
     G4_TRIO_OLD,
     G4_TRIO_SWAP,
     G4_TRIO_EARLY,
+    G4_TRIO_MISS_THIRD,
+    G4_TRIO_IRQ_FOURTH,
+    G4_TRIO_REPEAT_ONE,
+    G4_TRIO_REPEAT_ALL,
+    G4_TRIO_EARLY_THIRD,
 };
 
 typedef struct STM32G4Converter {
@@ -91,6 +96,8 @@ typedef struct STM32G4Converter {
     unsigned channel;
     uint32_t code;
     uint32_t first;
+    uint32_t third;
+    uint32_t fourth;
     uint32_t fault;
 
     struct {
@@ -100,6 +107,7 @@ typedef struct STM32G4Converter {
         uint32_t smpr;
         uint32_t sqr;
         uint32_t dr;
+        uint32_t previous;
         int64_t regulator;
         int64_t calibrated;
         int64_t ready;

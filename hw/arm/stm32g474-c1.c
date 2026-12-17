@@ -795,8 +795,26 @@ static void c1_instance_init(Object *obj)
                                    OBJ_PROP_FLAG_READWRITE);
     s->adc.adc1.first = 3071;
     s->adc.adc1.code = 1023;
+    s->adc.adc1.third = 2053;
+    s->adc.adc1.fourth = 2050;
     s->adc.adc2.first = 511;
     s->adc.adc2.code = 3072;
+    s->adc.adc2.third = 2040;
+    s->adc.adc2.fourth = 2055;
+    s->adc.adc3.third = 2051;
+    s->adc.adc3.fourth = 2039;
+    object_property_add_uint32_ptr(obj, "adc1-third", &s->adc.adc1.third,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc1-fourth", &s->adc.adc1.fourth,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc2-third", &s->adc.adc2.third,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc2-fourth", &s->adc.adc2.fourth,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc3-third", &s->adc.adc3.third,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "adc3-fourth", &s->adc.adc3.fourth,
+                                   OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "adc1-code", &s->adc.adc1.code,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint32_ptr(obj, "adc1-first", &s->adc.adc1.first,

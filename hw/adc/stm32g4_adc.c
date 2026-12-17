@@ -63,7 +63,8 @@ static void adc3_irq_update(STM32G4ADC *s)
     bool level = s->adc3.r.isr & s->ier;
 
     if ((count == 1 && s->irq_fault == G4_IRQ_DROP_FIRST) ||
-        (count == 2 && s->irq_fault == G4_IRQ_DROP_SECOND)) {
+        (count == 2 && s->irq_fault == G4_IRQ_DROP_SECOND) ||
+        (count == 4 && s->triplet_fault == G4_TRIO_IRQ_FOURTH)) {
         level = false;
     } else if (count == 2 && s->irq_fault == G4_IRQ_HELD && s->asserted) {
         level = true;
@@ -91,6 +92,7 @@ static void adc_finish(STM32G4Converter *s)
         /* OVRMOD reset value preserves unread data. */
         s->r.isr |= OVR;
     } else {
+        s->r.previous = s->r.dr;
         s->r.dr = s->r.held;
     }
     s->r.isr |= EOS | EOC;
@@ -162,7 +164,13 @@ static uint32_t adc_data(STM32G4Converter *s, int64_t now)
         ((s->number == 3 && group->shunt_fault == G4_SHUNT_OLD_DATA) ||
          (s->number == 1 && group->triplet_fault == G4_TRIO_OLD))) {
         seq = 1;
-        value = s->first;
+        value = s->r.previous;
+    } else if (seq == 4 &&
+               (group->triplet_fault == G4_TRIO_REPEAT_ALL ||
+                (s->number == 2 &&
+                 group->triplet_fault == G4_TRIO_REPEAT_ONE))) {
+        seq = 3;
+        value = s->r.previous;
     }
     trace_stm32g4_shunt_source(now, s->number, src->number, src->channel, seq);
     adc_event(s, "read", now, value);
@@ -246,8 +254,13 @@ static void adc_convert(STM32G4Converter *s, Clock *hclk, int64_t now)
      * Supply the first stimulus even after recent calibration. Subsequent
      * idle gaps over 1 ms also select it (ES0430 section 2.7.9).
      */
-    s->r.held = (s->r.count == 1 || now - s->r.last > 1000000)
-                ? s->first : s->code;
+    if (s->r.count == 1 || now - s->r.last > 1000000) {
+        s->r.held = s->first;
+    } else if (s->number <= 3 && s->r.count >= 3) {
+        s->r.held = s->r.count == 3 ? s->third : s->fourth;
+    } else {
+        s->r.held = s->code;
+    }
     if ((s->fault == ADC_FIRST_STUCK && s->r.count == 1) ||
         (s->fault == ADC_SECOND_STUCK && s->r.count == 2)) {
         s->r.sample = INT64_MAX;
@@ -325,6 +338,9 @@ static void adc_edge(void *opaque)
         if (s->number == 2 && group->triplet_fault == G4_TRIO_EARLY) {
             s->r.sample -= 1000;
         }
+    } else if (s->r.count == 3 && s->number == 1 &&
+               group->triplet_fault == G4_TRIO_EARLY_THIRD) {
+        s->r.sample -= 1000;
     }
     timer_mod(&s->event, s->r.sample);
 }
@@ -342,7 +358,10 @@ static void adc_trgo(void *opaque, int pin, int level)
     if (group->triplet_fault != G4_TRIO_FIRST || group->adc1.r.count) {
         adc_edge(&group->adc1);
     }
-    if (group->triplet_fault != G4_TRIO_SECOND || group->adc2.r.count != 1) {
+    if (!(group->triplet_fault == G4_TRIO_SECOND &&
+          group->adc2.r.count == 1) &&
+        !(group->triplet_fault == G4_TRIO_MISS_THIRD &&
+          group->adc2.r.count == 2)) {
         adc_edge(&group->adc2);
     }
     if (!group->clocked || !adc_armed(s) ||
@@ -650,10 +669,13 @@ static void adc_realize(DeviceState *dev, Error **errp)
 
     if (!clock_has_source(s->hclk) || s->shunt_fault >= ARRAY_SIZE(faults) ||
         s->irq_fault > G4_IRQ_CLEAR ||
-        s->triplet_fault > G4_TRIO_EARLY ||
+        s->triplet_fault > G4_TRIO_EARLY_THIRD ||
         s->adc1.first > 4095 || s->adc1.code > 4095 ||
+        s->adc1.third > 4095 || s->adc1.fourth > 4095 ||
         s->adc2.first > 4095 || s->adc2.code > 4095 ||
+        s->adc2.third > 4095 || s->adc2.fourth > 4095 ||
         s->adc3.first > 4095 || s->adc3.code > 4095 ||
+        s->adc3.third > 4095 || s->adc3.fourth > 4095 ||
         s->adc4.first > 4095 || s->adc4.code > 4095 ||
         s->adc5.first > 4095 || s->adc5.code > 4095 ||
         s->adc4.fault == ADC_CLOCK_MISSING ||

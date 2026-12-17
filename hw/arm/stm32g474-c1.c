@@ -18,7 +18,7 @@
 #include "hw/core/irq.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/boot.h"
-#include "hw/arm/machines-qom.h"
+#include "hw/core/boards.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/ssi/as5047p.h"
@@ -721,7 +721,6 @@ static const TypeInfo c1_info = {
     .instance_size = sizeof(C1Machine),
     .instance_init = c1_instance_init,
     .class_init = c1_class_init,
-    .interfaces = arm_machine_interfaces,
 };
 
 static void c1_register_types(void)

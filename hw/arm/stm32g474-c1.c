@@ -469,6 +469,12 @@ static MemTxResult gpio_read(void *opaque, hwaddr offset, uint64_t *data,
         }
         *data = p->afrl;
         break;
+    case GPIO_PUPDR:
+        if (p != &p->machine->a) {
+            return MEMTX_ERROR;
+        }
+        *data = p->pupdr;
+        break;
     case GPIO_MODER:
         *data = p->moder;
         break;
@@ -585,6 +591,7 @@ static void c1_reset(void *opaque)
     s->cs_preloaded = false;
     s->driver_low = false;
     s->b.odr = 0;
+    s->a.pupdr = 0x64000000;
     s->b.pupdr = 0x100;
     s->a.afrl = s->b.afrl = 0;
     s->power.apb = 0x400;

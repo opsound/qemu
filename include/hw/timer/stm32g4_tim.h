@@ -38,12 +38,15 @@ struct STM32G4Tim {
     QEMUTimer overflow;
     qemu_irq trgo;
     uint32_t fault;
+    bool periodic;
     bool drop_psc;
     bool skip_reload;
     struct {
         int64_t available;
         int64_t start;
         int64_t due;
+        uint64_t deadline_ticks;
+        uint32_t stopped_count;
         uint32_t cr1;
         uint32_t cr2;
         uint32_t sr;

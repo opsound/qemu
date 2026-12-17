@@ -141,3 +141,5 @@ stm32g4_tim_count(int64_t now, uint32_t cnt) "ns=%" PRId64 " cnt=%u"
 stm32g4_tim_update(int64_t now, int64_t due, uint32_t sr, uint32_t cr1) "ns=%" PRId64 " due=%" PRId64 " sr=0x%x cr1=0x%x"
 stm32g4_tim_trgo(int64_t now) "ns=%" PRId64
 stm32g4_tim_clear(int64_t now, uint32_t sr) "ns=%" PRId64 " sr=0x%x"
+stm32g4_tim_load(int64_t now, unsigned psc) "ns=%" PRId64 " psc=%u"
+stm32g4_tim_stop(int64_t now, uint32_t cnt) "ns=%" PRId64 " cnt=%u"

@@ -1,7 +1,7 @@
 /*
  * STM32G4 32-bit general-purpose timer, RM0440 rev 9 section 30.5.
- * Internal clock, buffered prescaler, edge-aligned upcount, one pulse.
- * No output, DMA, interrupt or software update can be enabled here.
+ * Internal clock, buffered prescaler, edge-aligned upcount, one pulse or
+ * free-running. No output, DMA or interrupt can be enabled here.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,6 +18,7 @@
 #define SMCR         0x08
 #define DIER         0x0c
 #define SR           0x10
+#define EGR          0x14
 #define CCMR1        0x18
 #define CCMR2        0x1c
 #define CCER         0x20
@@ -27,6 +28,7 @@
 
 #define CEN          BIT(0)
 #define OPM          BIT(3)
+#define MMS_ENABLE   BIT(4)
 #define MMS_UPDATE   (2u << 4)
 #define UIF          BIT(0)
 #define CCIF         (0xf << 1)
@@ -44,13 +46,13 @@ static void tim_update(void *opaque)
     STM32G4Tim *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    /* PSC is buffered even with ARPE clear. Only a natural update here. */
+    /* PSC is buffered even with ARPE clear. */
     if (!s->skip_reload) {
         s->r.active_psc = s->r.psc;
     }
     /* All four reset compare values match CNT = 0 on wrap. */
     s->r.sr |= UIF | CCIF;
-    if (s->fault != G4_TIM_CEN_STUCK) {
+    if ((s->r.cr1 & OPM) && s->fault != G4_TIM_CEN_STUCK) {
         s->r.cr1 &= ~CEN;
     }
     trace_stm32g4_tim_update(now, s->r.due, s->r.sr, s->r.cr1);
@@ -58,7 +60,13 @@ static void tim_update(void *opaque)
         trace_stm32g4_tim_trgo(now);
         qemu_irq_pulse(s->trgo);
     }
-    if (s->fault == G4_TIM_REPEAT && !s->r.repeated) {
+    if (s->periodic && !(s->r.cr1 & OPM)) {
+        /* Round once from CEN, without accumulating dispatch delays. */
+        s->r.deadline_ticks += ((uint64_t)s->r.arr + 1) *
+                               (1 + s->r.active_psc);
+        s->r.due = s->r.start + tim_delay(s, s->r.deadline_ticks);
+        timer_mod(&s->overflow, s->r.due);
+    } else if (s->fault == G4_TIM_REPEAT && !s->r.repeated) {
         s->r.repeated = true;
         s->r.due += tim_delay(s, ((uint64_t)s->r.arr + 1) *
                               (1 + s->r.active_psc));
@@ -76,6 +84,7 @@ static void tim_start(STM32G4Tim *s, int64_t now)
         ticks += ticks / 2;
     }
     s->r.start = now;
+    s->r.deadline_ticks = ticks;
     s->r.due = now + tim_delay(s, ticks);
     s->r.repeated = false;
     trace_stm32g4_tim_start(now, s->r.arr, s->r.active_psc, s->r.due);
@@ -89,12 +98,15 @@ static uint32_t tim_count(STM32G4Tim *s, int64_t now)
     uint64_t ticks;
 
     if (!(s->r.cr1 & CEN)) {
-        return 0;
+        return s->r.stopped_count;
     }
     ticks = clock_ns_to_ticks(s->timclk, now - s->r.start) /
             (1 + s->r.active_psc);
     if (s->fault == G4_TIM_STALLED) {
         return MIN(ticks, ((uint64_t)s->r.arr + 1) / 2);
+    }
+    if (s->periodic && !(s->r.cr1 & OPM)) {
+        return ticks % ((uint64_t)s->r.arr + 1);
     }
     return MIN(ticks, s->r.arr);
 }
@@ -155,12 +167,22 @@ static MemTxResult tim_write(void *opaque, hwaddr offset, uint64_t data,
 
     if (size != (offset == PSC ? 2 : 4) ||
         !s->r.clocked || now < s->r.available ||
-        (s->r.cr1 & CEN)) {
+        ((s->r.cr1 & CEN) &&
+         !(s->periodic && (offset == SR || (offset == CR1 && !data))))) {
         return MEMTX_ERROR;
     }
     switch (offset) {
     case CR1:
-        if (data != OPM && data != (OPM | CEN)) {
+        if (s->periodic && !data) {
+            s->r.stopped_count = tim_count(s, now);
+            timer_del(&s->overflow);
+            s->r.cr1 = 0;
+            trace_stm32g4_tim_stop(now, s->r.stopped_count);
+            break;
+        }
+        if (s->periodic ? (data != CEN || s->r.cr2 != MMS_UPDATE ||
+                           s->r.stopped_count || !s->r.active_psc) :
+                          (data != OPM && data != (OPM | CEN))) {
             return MEMTX_ERROR;
         }
         s->r.cr1 = data;
@@ -169,10 +191,20 @@ static MemTxResult tim_write(void *opaque, hwaddr offset, uint64_t data,
         }
         break;
     case CR2:
-        if (data != MMS_UPDATE) {
+        if (data != MMS_UPDATE && !(s->periodic && data == MMS_ENABLE)) {
             return MEMTX_ERROR;
         }
         s->r.cr2 = data;
+        break;
+    case EGR:
+        /* Allow UG only with CEN clear and TRGO sourced from CNT_EN. */
+        if (!s->periodic || data != 1 || s->r.cr2 != MMS_ENABLE) {
+            return MEMTX_ERROR;
+        }
+        s->r.active_psc = s->r.psc;
+        s->r.stopped_count = 0;
+        s->r.sr |= UIF;
+        trace_stm32g4_tim_load(now, s->r.active_psc);
         break;
     case ARR:
         if (!data) {
@@ -256,7 +288,7 @@ static void tim_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
     ResettableClass *rc = RESETTABLE_CLASS(oc);
 
-    dc->desc = "STM32G4 one-pulse timer";
+    dc->desc = "STM32G4 internal update timer";
     dc->realize = tim_realize;
     dc->user_creatable = false;
     rc->phases.enter = tim_reset;

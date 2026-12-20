@@ -570,6 +570,12 @@ config ASPEED_SOC
     select USB_EHCI_PCI_ASPEED
     select SDHCI
 
+config STM32H723_JIKU
+    bool
+    depends on TCG && ARM
+    select ARM_V7M
+    select GENERIC_LOADER
+
 config STM32F405_XDRIVE_MINI
     bool
     depends on TCG && ARM
